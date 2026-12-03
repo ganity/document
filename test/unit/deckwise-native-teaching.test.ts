@@ -1,4 +1,5 @@
 import { webcrypto } from 'node:crypto';
+import { getLanguage, LanguageCode, setLanguage } from '@ranuts/shared/i18n';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   initializeNativeTeaching,
@@ -89,11 +90,25 @@ function mount(locked = false, slides?: any[], objects = [{ logicalId: 'object',
     media: [],
     identity: { pages: [{ pageId: 'page', objects }] },
   };
-  const parts: Array<{ GetXml(): string; Delete(): void }> = [];
+  const parts: Array<{
+    GetXml(): string;
+    GetNodes(path: string): Array<{ SetXml(xml: string): void }>;
+    Delete(): void;
+  }> = [];
   const namespaces = new WeakMap<object, string | null>();
   const add = (xml: string) => {
     const part = {
       GetXml: () => xml,
+      GetNodes: (path: string) => {
+        if (path !== '/teaching') return [];
+        return [
+          {
+            SetXml(value: string) {
+              xml = value;
+            },
+          },
+        ];
+      },
       Delete: () => {
         parts.splice(parts.indexOf(part), 1);
       },
@@ -115,7 +130,7 @@ function mount(locked = false, slides?: any[], objects = [{ logicalId: 'object',
     AscBuilder: {
       ApiCustomXmlParts: class {
         GetAll() {
-          return [...parts];
+          return parts.map((part) => ({ ...part }));
         }
         GetByNamespace(namespace: string) {
           return parts.filter((part) => namespaces.get(part) === namespace);
@@ -304,9 +319,15 @@ it('resolves nested native teaching targets without replacing them with their pa
   expect(selectedAttentionTargets([group] as any, [target], objects)).toEqual(['object']);
   group.spTree.splice(0);
   slides[1].cSld.spTree.push(target);
-  expect(() => geometry()).toThrow('不在当前页');
-  slides[1].cSld.spTree.splice(0);
-  expect(() => geometry()).toThrow('已删除');
+  const language = getLanguage();
+  setLanguage(LanguageCode.EN);
+  try {
+    expect(() => geometry()).toThrow('on a different slide');
+    slides[1].cSld.spTree.splice(0);
+    expect(() => geometry()).toThrow('was deleted');
+  } finally {
+    setLanguage(language);
+  }
 });
 
 it('routes write, confirmation and local reads through native history with no Host fallback', async () => {
@@ -399,9 +420,18 @@ it('detects same-count native animation reorder before playing a different objec
     asc_getDelay: () => 0,
   });
   const effects = [effect('native1'), effect('native2')];
-  mount(false, [
-    { cSld: { spTree: [shape('4', 'native1'), shape('5', 'native2')] }, timing: { getAllAnimEffects: () => effects } },
-  ]);
+  const slide = {
+    cSld: { spTree: [shape('4', 'native1'), shape('5', 'native2')] },
+    timing: { getAllAnimEffects: () => effects },
+    createDuplicate() {
+      return {
+        cSld: { spTree: [shape('4', 'copy1'), shape('5', 'copy2')] },
+        timing: { getAllAnimEffects: () => [effect('copy1'), effect('copy2')] },
+      };
+    },
+  };
+  const slides = [slide];
+  mount(false, slides);
   replaceNativeTeachingPage({
     documentId: 'document',
     expectedRevision: 'revision',
@@ -419,6 +449,9 @@ it('detects same-count native animation reorder before playing a different objec
   expect(() => assertNativeTeachingAnimations(1)).toThrow('动画顺序');
   effects.reverse();
   expect(() => assertNativeTeachingAnimations(1)).not.toThrow();
+  slides.push(slide.createDuplicate() as typeof slide);
+  expect(readNativeTeaching()!.pages[1].actions[0].id).not.toBe('animation0');
+  expect(() => assertNativeTeachingAnimations(2)).not.toThrow();
 });
 
 it('activates a fresh document from loaded notes once without a Host or parser', () => {
@@ -789,6 +822,40 @@ it('restores the immutable copy seed when Undo precedes the first copied-page ca
   parts.splice(0);
   add(originalXml);
   expect(readNativeTeaching()!.pages[1].actions[0].text).toBe('Before');
+});
+it('copies a generated Quiz with its question image, new IDs and intact answer', async () => {
+  const slide = {
+    cSld: { spTree: [] },
+    createDuplicate() {
+      return { ...this };
+    },
+  };
+  const slides = [slide];
+  const { parts, add, data } = mount(false, slides);
+  const question = {
+    id: 'generated-question',
+    type: 'single',
+    question: 'Choose A',
+    options: [
+      { value: 'A', label: 'One' },
+      { value: 'B', label: 'Two' },
+    ],
+    answer: ['A'],
+    image: { src: 'data:image/png;base64,aW1hZ2U=', mimeType: 'image/png' },
+  };
+  const root = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
+  root.documentElement.textContent = JSON.stringify({
+    ...data,
+    generation: { pages: [{ pageId: 'page', quiz: { type: 'quiz', questions: [question] } }] },
+  });
+  parts[0].Delete();
+  add(new XMLSerializer().serializeToString(root));
+  readNativeTeaching();
+  slides.push(slide.createDuplicate());
+  const view = (await routeNativeTeaching('open', {}, 2))!.value as any;
+  const copied = view.assessment.classroom.scenes[1].content.questions[0];
+  expect(copied.id).not.toBe(question.id);
+  expect(copied).toEqual({ ...question, id: copied.id });
 });
 it.each(['practice', 'pbl', 'discussion'])(
   'projects %s as a bound interaction rather than an invalid Quiz',

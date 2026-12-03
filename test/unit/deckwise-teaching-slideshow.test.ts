@@ -1,3 +1,4 @@
+import { LanguageCode, setLanguage } from '@ranuts/shared/i18n';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ api: null as any, dirty: false }));
 vi.mock('../../lib/agent-plugin/editor-bridge', () => ({ getEditorApi: () => state.api }));
@@ -7,6 +8,7 @@ import * as nativeTeaching from '../../lib/deckwise-native-teaching';
 let manager: any, callbacks: Map<string, () => void>, complete: boolean;
 let show: ReturnType<typeof createTeachingSlideshow> | undefined;
 beforeEach(() => {
+  setLanguage(LanguageCode.ZH);
   vi.useFakeTimers();
   state.dirty = false;
   complete = false;

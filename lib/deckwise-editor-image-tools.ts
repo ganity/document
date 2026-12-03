@@ -1,3 +1,4 @@
+import { getLanguage } from '@ranuts/shared/i18n';
 import { captureDocumentToolTarget } from './agent-plugin/document-tool-action';
 import { centeredSlideImageBox, prepareSlideImageInsertion } from './agent-plugin/slide-image-insertion';
 import { validateSlidePng } from './agent-plugin/slide-image-png';
@@ -109,7 +110,7 @@ export function createDeckwiseImageTools(
 
   const section = create('aside');
   section.dataset.editorImageTools = '';
-  section.setAttribute('aria-label', 'AI 图片工具');
+  section.setAttribute('aria-label', getLanguage() === 'en' ? 'AI image tools' : 'AI 图片工具');
   const design = create('div');
   design.className = 'image-design';
   const form = create('div');
@@ -169,7 +170,7 @@ export function createDeckwiseImageTools(
   const notice = create('p');
   notice.setAttribute('role', 'status');
   const words = label('艺术字文案', text);
-  const title = create('h2', 'AI 图片工具');
+  const title = create('h2', getLanguage() === 'en' ? 'AI image tools' : 'AI 图片工具');
   let selectedStyle: ArtStyle = 'course';
   let choices: Model[] = [];
   let mode: Mode;

@@ -1,10 +1,13 @@
-import { expect, it, vi } from 'vitest';
+import { LanguageCode, setLanguage } from '@ranuts/shared/i18n';
+import { beforeEach, expect, it, vi } from 'vitest';
 const state = vi.hoisted(() => ({ context: null as any }));
 vi.mock('../../lib/agent-plugin/editor-bridge', () => ({
   requireEditorContext: () => state.context,
   getEditorApi: () => state.context?.api,
 }));
 import { prepareSpeechNativeSchedule } from '../../lib/deckwise-teaching-native-schedule';
+
+beforeEach(() => setLanguage(LanguageCode.ZH));
 
 function fixture(kinds: number[]) {
   const createEffect = vi.fn(() => {
