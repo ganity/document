@@ -2812,16 +2812,39 @@ export function mountDeckwiseTeachingSidebar(
   function renderPageCreation() {
     const english = getLanguage() === 'en';
     const menu = element('details');
-    menu.append(element('summary', english ? 'New slide' : '新建页面'));
+    menu.className = 'teaching-new-slide';
+    // Keep the SDK from redirecting focus to the canvas while using this menu.
+    menu.setAttribute('oo_editor_input', 'true');
+    const trigger = element('summary');
+    const plus = element('span', '+');
+    const arrow = element('span', '▾');
+    plus.setAttribute('aria-hidden', 'true');
+    arrow.setAttribute('aria-hidden', 'true');
+    trigger.append(plus, english ? 'New' : '新建', arrow);
+    trigger.setAttribute('aria-label', english ? 'New slide' : '新建页面');
+    const options = element('div');
+    options.className = 'teaching-new-slide-options';
+    menu.append(trigger, options);
+    menu.addEventListener('focusout', (event) => {
+      if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false;
+    });
+    menu.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !menu.open) return;
+      event.preventDefault();
+      trigger.focus();
+      menu.open = false;
+    });
     for (const [kind, title] of [
-      ['slide', english ? 'New blank slide' : '新建普通页'],
-      ['quiz', english ? 'New Quiz' : '新建 Quiz 页'],
-      ['checkpoint', english ? 'New discussion' : '新建互动页'],
+      ['slide', english ? 'Blank slide' : '普通页'],
+      ['quiz', english ? 'Quiz' : '测验页（Quiz）'],
+      ['checkpoint', english ? 'Discussion' : '课堂互动页'],
     ] as const) {
-      menu.append(
+      options.append(
         button(
           title,
-          () =>
+          () => {
+            trigger.focus();
+            menu.open = false;
             void run(async () => {
               await saveCurrent();
               const target = deckwiseEditorBridge.getContext(binding);
@@ -2830,7 +2853,8 @@ export function mountDeckwiseTeachingSidebar(
               await updateManualPage('page-insert', { kind }, target);
               if (kind !== 'slide')
                 restoreFocus = () => panel?.querySelector<HTMLElement>('[data-manual-assessment] textarea')?.focus();
-            }),
+            });
+          },
           !editable() || getReadonlyMode() || nativeSlideshow,
         ),
       );
@@ -3042,7 +3066,7 @@ export function mountDeckwiseTeachingSidebar(
       return;
     }
     const native = hasNativeTeaching();
-    if (native && !getReadonlyMode()) panel.append(renderPageCreation());
+    if (native && !getReadonlyMode()) statusBar.prepend(renderPageCreation());
     const template = page()?.manualAssessment;
     if (draftError || draftRevision || changed() || localDrafts.has(view.pageId)) {
       const recovery = element('div');
@@ -3680,6 +3704,8 @@ export function mountDeckwiseTeachingSidebar(
           surface?.addEventListener(type, (event) => event.stopPropagation());
       const nativeClick = (event: Event) => {
         const target = event.target as Element;
+        const menu = panel?.querySelector<HTMLDetailsElement>('.teaching-new-slide[open]');
+        if (menu && !menu.contains(target)) menu.open = false;
         if (target.closest('#right-menu .tool-menu-btns button:not(.agent-sidebar-entry)')) {
           if (open || imagesOpen) showPanel(null);
         }

@@ -156,7 +156,7 @@ export const teachingFlowStyles = `
     --teaching-line:var(--border-regular-control,#e2e7e4);
     --teaching-muted:var(--text-secondary,#7b8981);
     --teaching-surface:var(--background-toolbar,#f5f7f6);
-    display:flex; flex-direction:column; gap:0; padding:0; overflow:hidden;
+    display:flex; flex-direction:column; gap:0; padding:0; overflow:hidden; container-type:inline-size;
     font-size:12px; line-height:1.5; font-family:inherit;
   }
   .deckwise-teaching-sidebar * { box-sizing:border-box; }
@@ -174,6 +174,16 @@ export const teachingFlowStyles = `
   .deckwise-teaching-sidebar .teaching-statusbar { display:flex; align-items:center; gap:4px; padding:4px 16px 10px; flex:none; position:relative; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status] { flex:1; min-width:0; margin:0; font-size:11px; color:var(--teaching-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status][role=alert] { color:#b54735; white-space:normal; }
+  .deckwise-teaching-sidebar .teaching-new-slide { flex:none; position:relative; }
+  .deckwise-teaching-sidebar .teaching-new-slide summary { list-style:none; display:flex; align-items:center; gap:4px; height:28px; padding:0 6px; border:1px solid var(--teaching-line); border-radius:7px; white-space:nowrap; cursor:pointer; }
+  .deckwise-teaching-sidebar .teaching-new-slide summary::-webkit-details-marker { display:none; }
+  .deckwise-teaching-sidebar .teaching-new-slide summary:hover,.deckwise-teaching-sidebar .teaching-new-slide[open] summary { background:var(--teaching-surface); }
+  .deckwise-teaching-sidebar .teaching-new-slide-options { position:absolute; z-index:7; inset-block-start:100%; inset-inline-start:0; min-width:132px; padding:4px; border:1px solid var(--teaching-line); border-radius:8px; background:var(--background-normal,#fff); box-shadow:0 4px 12px #0003; }
+  .deckwise-teaching-sidebar .teaching-new-slide-options button { display:flex; justify-content:flex-start; width:100%; }
+  @container (max-width:245px) {
+    .deckwise-teaching-sidebar .teaching-statusbar:has(.teaching-new-slide) { padding-inline:4px; gap:2px; }
+    .deckwise-teaching-sidebar .teaching-statusbar:has(.teaching-new-slide) :is(button.teaching-icon-button,.teaching-page-info summary) { width:24px; padding-inline:3px; }
+  }
   .deckwise-teaching-sidebar .teaching-media-warning { flex:none; }
   .deckwise-teaching-sidebar .teaching-media-warning button { color:var(--text-warning,#d19838); }
   .deckwise-teaching-sidebar .teaching-media-warning button[aria-expanded=true] { background:var(--teaching-surface); }

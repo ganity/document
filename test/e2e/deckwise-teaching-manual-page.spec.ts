@@ -52,9 +52,13 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
     );
   const editor = page.frameLocator('iframe#editorFrame').frameLocator('iframe[name=frameEditor]');
   const sidebar = editor.locator('.deckwise-teaching-sidebar');
+  const toolbar = sidebar.locator('.teaching-statusbar');
+  const newSlide = toolbar.locator(':scope > :first-child > summary');
+  const options = toolbar.locator('.teaching-new-slide-options');
   const create = async (title: string) => {
-    await sidebar.getByText('New slide', { exact: true }).click();
-    await sidebar.getByRole('button', { name: title, exact: true }).click();
+    await newSlide.click();
+    await options.getByRole('button', { name: title, exact: true }).click();
+    await expect(options).toBeHidden();
   };
   const view = sidebar.locator('[data-status]');
   const question = sidebar.locator('[data-manual-assessment]');
@@ -76,10 +80,29 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
         { number, suffix },
       );
 
-  await create('New blank slide');
+  await expect(newSlide).toHaveAccessibleName('New slide');
+  await sidebar.evaluate((node) => {
+    node.style.width = '230px';
+  });
+  expect(await toolbar.evaluate((node) => node.scrollWidth)).toBe(await toolbar.evaluate((node) => node.clientWidth));
+  const before = await toolbar.boundingBox();
+  await newSlide.press('Enter');
+  await expect(options).toBeVisible();
+  expect((await toolbar.boundingBox())?.height).toBe(before?.height);
+  await newSlide.press('Tab');
+  await expect(options.getByRole('button', { name: 'Blank slide', exact: true })).toBeFocused();
+  await options.getByRole('button', { name: 'Quiz', exact: true }).press('Escape');
+  await expect(options).toBeHidden();
+  await expect(newSlide).toBeFocused();
+  await newSlide.click();
+  await sidebar.getByText('Teaching flow', { exact: true }).click();
+  await expect(options).toBeHidden();
+  await sidebar.evaluate((node) => node.style.removeProperty('width'));
+
+  await create('Blank slide');
   await expect.poll(async () => (await teaching()).project.pages.length).toBe(2);
   expect((await teaching('open', 2)).project.pages[1].actions).toEqual([]);
-  await create('New Quiz');
+  await create('Quiz');
   await expect(question.getByRole('textbox', { name: 'Question', exact: true })).toBeFocused();
   await expect(question.getByText('Question incomplete')).toBeVisible();
   const draft = (await teaching('open', 3)).project.pages[2];
@@ -120,7 +143,7 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
     await sidebar.getByRole('button', { name: 'Stop preview' }).click();
   }
 
-  await create('New discussion');
+  await create('Discussion');
   await question.getByRole('textbox', { name: 'Question', exact: true }).fill('What would you do?');
   await question.getByRole('textbox', { name: 'Reference answer' }).fill('Ask the team.');
   await question.getByRole('textbox', { name: /Key points/ }).fill('Listen\nCheck assumptions');
