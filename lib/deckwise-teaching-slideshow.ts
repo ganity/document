@@ -1,3 +1,4 @@
+import { getLanguage } from '@ranuts/shared/i18n';
 import { hasNativeTeaching } from './deckwise-native-teaching';
 import type { SpeechNativeSchedule } from './deckwise-teaching-native-schedule';
 import { getEditorApi } from './agent-plugin/editor-bridge';
@@ -7,7 +8,12 @@ import { teachingShapes } from './deckwise-teaching-preview';
 export class TeachingAnimationSyncError extends Error {}
 
 /** Read the supported saved main sequence without starting a presentation. */
-export function inspectTeachingAnimations(page: number, grouped = false, mode: 'bound' | 'native' = 'bound') {
+export function inspectTeachingAnimations(
+  page: number,
+  grouped = false,
+  mode: 'bound' | 'native' = 'bound',
+  canvas?: HTMLElement,
+) {
   const native = hasNativeTeaching();
   const api = getEditorApi() as any;
   const manager = api?.WordControl?.DemonstrationManager;
@@ -15,14 +21,18 @@ export function inspectTeachingAnimations(page: number, grouped = false, mode: '
   if (
     (hasUnsavedChanges() && !hasNativeTeaching()) ||
     !slide ||
-    api.isSlideShow?.() ||
+    (api.isSlideShow?.() && (!canvas || manager?.DemonstrationDiv !== canvas)) ||
     !manager?.IsMainSeqFinished ||
     !api.asc_registerCallback ||
     !api.asc_unregisterCallback ||
     !api.StartDemonstration ||
     !api.EndDemonstration
   )
-    throw new Error('请先保存并重新打开 PPT，再启动教学放映');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'Save and reopen the PPT before starting the teaching slideshow.'
+        : '请先保存并重新打开 PPT，再启动教学放映',
+    );
   let effects: any[] = [];
   if (slide.timing) {
     effects = slide.timing.getAllAnimEffects?.();
@@ -90,9 +100,18 @@ export function inspectTeachingAnimations(page: number, grouped = false, mode: '
             effect.asc_getRewind?.(),
         ))
     )
-      throw new TeachingAnimationSyncError('本页包含尚未支持同步教学提示的动画，请使用原生放映');
+      throw new TeachingAnimationSyncError(
+        getLanguage() === 'en'
+          ? 'This slide contains animations that cannot be synced with teaching cues. Use the native slideshow.'
+          : '本页包含尚未支持同步教学提示的动画，请使用原生放映',
+      );
   }
-  if (slide.isAdvanceAfterTransition?.()) throw new Error('当前页设置了自动换页，请先关闭自动换页再预览教学');
+  if (slide.isAdvanceAfterTransition?.())
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'Turn off automatic slide advance before previewing teaching on this slide.'
+        : '当前页设置了自动换页，请先关闭自动换页再预览教学',
+    );
   const hasMedia = (shapes: any[]): boolean =>
     shapes.some(
       (shape) =>
@@ -102,12 +121,21 @@ export function inspectTeachingAnimations(page: number, grouped = false, mode: '
         (shape.spTree && hasMedia(shape.spTree)),
     );
   // Embedded native media needs its own verified owner/completion adapter.
-  if (hasMedia(slide.cSld.spTree)) throw new Error('当前页含原生嵌入媒体，请使用原生放映或教学播放器，避免重复播放');
+  if (hasMedia(slide.cSld.spTree))
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'This slide contains embedded media. Use the native slideshow or lesson player to avoid playing it twice.'
+        : '当前页含原生嵌入媒体，请使用原生放映或教学播放器，避免重复播放',
+    );
   if (
     effects.length &&
     (typeof manager.OnNextSlideAnimPlayer !== 'function' || typeof manager.StartAnimation !== 'function')
   )
-    throw new Error('当前编辑器不支持逐步播放原生动画');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'This editor cannot play native animations one step at a time.'
+        : '当前编辑器不支持逐步播放原生动画',
+    );
   const steps: (typeof effects)[] = [];
   for (const effect of effects) {
     if (effect.cTn.nodeType === 2 || ((native || mode === 'native') && !steps.length)) steps.push([effect]);
@@ -124,6 +152,7 @@ export function createTeachingSlideshow(input: {
   timelineStepCount?: number;
   generatedMotions?: boolean;
   schedule?: SpeechNativeSchedule;
+  retained?: { surface: HTMLElement; canvas: HTMLElement };
   onReady(): void;
   onExit(): void;
   onError(error: Error): void;
@@ -134,6 +163,7 @@ export function createTeachingSlideshow(input: {
     input.page,
     input.generatedMotions,
     bound && !schedule ? 'bound' : 'native',
+    input.retained?.canvas,
   );
   if (schedule && schedule.slide !== slide) throw new Error('Scheduled animation slide changed');
   const animatedIds = new Set(
@@ -153,19 +183,24 @@ export function createTeachingSlideshow(input: {
       ? []
       : effects;
   if (bound && !schedule && (!effects.length || input.timelineStepCount !== steps.length))
-    throw new Error('教学时间轴与已保存 PPT 动画数量不一致，请重新绑定');
-  const surface = input.doc.createElement('section');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'The teaching timeline no longer matches the saved animations. Link them again.'
+        : '教学时间轴与已保存 PPT 动画数量不一致，请重新绑定',
+    );
+  const surface = input.retained?.surface ?? input.doc.createElement('section');
+  surface.removeAttribute('data-exit-hidden');
   surface.dataset.teachingSlideshow = '';
   surface.dataset.teachingPage = String(input.page);
   surface.style.cssText = 'position:fixed;inset:0;z-index:10000;background:#000;color:#fff;';
-  surface.setAttribute('aria-label', '本页教学放映');
-  const canvas = input.doc.createElement('div');
-  canvas.id = `deckwise-teaching-show-${crypto.randomUUID()}`;
+  surface.setAttribute('aria-label', getLanguage() === 'en' ? 'Teaching slideshow for this slide' : '本页教学放映');
+  const canvas = input.retained?.canvas ?? input.doc.createElement('div');
+  canvas.id ||= `deckwise-teaching-show-${crypto.randomUUID()}`;
   canvas.dataset.deckwiseTeachingCanvas = '';
   // The native controller keeps this explicit canvas instead of opening its default preview.
   canvas.style.cssText = 'position:absolute;inset:0 0 var(--teaching-controls-height,57px);';
   const controls = input.doc.createElement('nav');
-  controls.setAttribute('aria-label', '教学放映控制');
+  controls.setAttribute('aria-label', getLanguage() === 'en' ? 'Teaching slideshow controls' : '教学放映控制');
   controls.style.cssText =
     'z-index:50;position:absolute;bottom:0;left:0;right:0;box-sizing:border-box;background:#14171c;border-top:1px solid #30343b;color:#e8ebef;font:13px/1.4 sans-serif;';
   const style = input.doc.createElement('style');
@@ -210,8 +245,11 @@ export function createTeachingSlideshow(input: {
   surface.append(style);
   for (const type of ['keydown', 'keyup', 'keypress', 'pointerdown', 'mousedown', 'wheel'])
     controls.addEventListener(type, (event) => event.stopPropagation());
-  surface.append(canvas, controls);
-  input.doc.body.append(surface);
+  if (!input.retained) {
+    surface.append(canvas);
+    input.doc.body.append(surface);
+  }
+  surface.append(controls);
   let playing = false;
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   const setPlaying = (active: boolean) => {
@@ -277,7 +315,13 @@ export function createTeachingSlideshow(input: {
       manager.SlideNum !== input.page - 1 ||
       api.WordControl.m_oLogicDocument.Slides[input.page - 1] !== slide
     )
-      return Promise.reject(new Error('原生动画页面已变化，请重新打开教学放映'));
+      return Promise.reject(
+        new Error(
+          getLanguage() === 'en'
+            ? 'The slide for the native animation changed. Restart the teaching slideshow.'
+            : '原生动画页面已变化，请重新打开教学放映',
+        ),
+      );
     if (schedule) {
       if (expectedIndex === undefined && !ready && !paused && schedule.hasUnbound) {
         if (manager.OnNextSlideAnimPlayer() !== true) throw new Error('Native unbound animation did not start');
@@ -305,7 +349,13 @@ export function createTeachingSlideshow(input: {
     }
     const current = slide.timing?.getAllAnimEffects() ?? [];
     if (current.length !== effects.length || current.some((effect: any, i: number) => effect !== effects[i]))
-      return Promise.reject(new Error('原生动画序列已变化，请保存并重新打开 PPT'));
+      return Promise.reject(
+        new Error(
+          getLanguage() === 'en'
+            ? 'The native animation sequence changed. Save and reopen the PPT.'
+            : '原生动画序列已变化，请保存并重新打开 PPT',
+        ),
+      );
     if (
       disposed ||
       (!bound && effects.every((effect) => effect.isAtEnd())) ||
@@ -313,10 +363,22 @@ export function createTeachingSlideshow(input: {
       pending ||
       manager.Transition.IsPlaying()
     )
-      return Promise.reject(new Error('请等待当前动画完成，或先继续播放'));
+      return Promise.reject(
+        new Error(
+          getLanguage() === 'en'
+            ? 'Wait for the current animation to finish or resume playback first.'
+            : '请等待当前动画完成，或先继续播放',
+        ),
+      );
     const index = steps.findIndex((group) => group.some((effect) => !effect.isAtEnd()));
     if (bound && (expectedIndex !== index || index !== ownedCompleted))
-      return Promise.reject(new Error('原生动画步骤与教学时间轴不一致'));
+      return Promise.reject(
+        new Error(
+          getLanguage() === 'en'
+            ? 'The native animation step does not match the teaching timeline.'
+            : '原生动画步骤与教学时间轴不一致',
+        ),
+      );
     if (
       index < 0 ||
       steps[index].some((effect) => !effect.isIdle()) ||
@@ -325,18 +387,25 @@ export function createTeachingSlideshow(input: {
         .flat()
         .some((effect) => !effect.isIdle())
     )
-      return Promise.reject(new Error('原生动画已在播放或已完成'));
+      return Promise.reject(
+        new Error(
+          getLanguage() === 'en' ? 'The native animation is already playing or complete.' : '原生动画已在播放或已完成',
+        ),
+      );
     return new Promise<void>((resolve, reject) => {
       pending = { index, resolve, reject };
       try {
         // Unlike NextSlide, this finite SDK entry never falls through to advancing the page.
-        if (manager.OnNextSlideAnimPlayer() !== true) throw new Error('原生动画步骤未能启动');
+        if (manager.OnNextSlideAnimPlayer() !== true)
+          throw new Error(
+            getLanguage() === 'en' ? 'The native animation step could not start.' : '原生动画步骤未能启动',
+          );
       } catch (error) {
         failPending(error instanceof Error ? error : new Error(String(error)));
       }
     });
   };
-  const nextButton = button('下一步 PPT 动画', () => {
+  const nextButton = button(getLanguage() === 'en' ? 'Next PPT animation' : '下一步 PPT 动画', () => {
     void next().catch((error) => {
       if (!disposed) input.onError(error);
     });
@@ -354,8 +423,8 @@ export function createTeachingSlideshow(input: {
       if (schedule || (!bound && effects.length) || pending) manager.StartAnimation(input.page - 1);
     }
   };
-  const pauseButton = button('暂停 PPT 动画', pause);
-  const resumeButton = button('继续 PPT 动画', resume);
+  const pauseButton = button(getLanguage() === 'en' ? 'Pause PPT animation' : '暂停 PPT 动画', pause);
+  const resumeButton = button(getLanguage() === 'en' ? 'Resume PPT animation' : '继续 PPT 动画', resume);
   nextButton.disabled = pauseButton.disabled = resumeButton.disabled = true;
   nativeControls.append(progress, nextButton, pauseButton, resumeButton);
   if (effects.length && (!bound || schedule?.hasUnbound)) controls.append(nativeControls);
@@ -394,23 +463,31 @@ export function createTeachingSlideshow(input: {
   };
   const events = ['asc_onDemonstrationSlideChanged', 'asc_onEndDemonstration'];
   for (const event of events) api.asc_registerCallback(event, changed);
-  const dispose = () => {
+  const close = () => {
+    try {
+      if (manager.Mode && manager.DemonstrationDiv === canvas) api.EndDemonstration();
+    } finally {
+      surface.remove();
+    }
+  };
+  const dispose = (retain = false) => {
     if (disposed) return;
     disposed = true;
     clearTimeout(exitTimer);
     surface.removeEventListener('pointermove', revealExit, true);
     layout?.disconnect();
     cancelAnimationFrame(layoutFrame);
-    failPending(new Error('原生动画放映已停止'));
+    failPending(new Error(getLanguage() === 'en' ? 'Native animation playback stopped.' : '原生动画放映已停止'));
     cancelAnimationFrame(frame);
     for (const event of events) api.asc_unregisterCallback(event, changed);
     for (const type of blockedEvents) input.doc.removeEventListener(type, blockAdvance, true);
     try {
-      if (manager.Mode && manager.DemonstrationDiv === canvas) api.EndDemonstration();
+      if (!retain) close();
     } finally {
       restoreDrawer?.();
       schedule?.restore();
-      surface.remove();
+      controls.remove();
+      style.remove();
     }
   };
   const check = () => {
@@ -453,7 +530,10 @@ export function createTeachingSlideshow(input: {
       if (schedule) {
         if (slide.timing !== schedule.timing) throw new Error('Scheduled native animation changed');
         const active = unboundEffects.some((effect) => !effect.isIdle() && !effect.isAtEnd());
-        progress.textContent = `PPT 动画 ${unboundEffects.filter((effect) => effect.isAtEnd()).length}/${unboundEffects.length}`;
+        progress.textContent =
+          getLanguage() === 'en'
+            ? `PPT animation ${unboundEffects.filter((effect) => effect.isAtEnd()).length}/${unboundEffects.length}`
+            : `PPT 动画 ${unboundEffects.filter((effect) => effect.isAtEnd()).length}/${unboundEffects.length}`;
         nextButton.disabled = paused || ready || active || manager.Transition.IsPlaying();
         pauseButton.disabled = paused;
         resumeButton.disabled = !paused;
@@ -467,10 +547,17 @@ export function createTeachingSlideshow(input: {
       if (effects.length && !schedule) {
         const current = slide.timing.getAllAnimEffects();
         if (current.length !== effects.length || current.some((effect: any, i: number) => effect !== effects[i]))
-          throw new Error('原生动画序列已变化，请保存并重新打开 PPT');
+          throw new Error(
+            getLanguage() === 'en'
+              ? 'The native animation sequence changed. Save and reopen the PPT.'
+              : '原生动画序列已变化，请保存并重新打开 PPT',
+          );
         const completed = effects.filter((effect) => effect.isAtEnd()).length;
         const active = effects.some((effect) => !effect.isIdle() && !effect.isAtEnd());
-        progress.textContent = `PPT 动画 ${completed}/${effects.length}${paused ? ' · 已暂停' : active ? ' · 播放中' : ''}`;
+        progress.textContent =
+          getLanguage() === 'en'
+            ? `PPT animation ${completed}/${effects.length}${paused ? (getLanguage() === 'en' ? ' · Paused' : ' · 已暂停') : active ? (getLanguage() === 'en' ? ' · Playing' : ' · 播放中') : ''}`
+            : `PPT 动画 ${completed}/${effects.length}${paused ? (getLanguage() === 'en' ? ' · Paused' : ' · 已暂停') : active ? (getLanguage() === 'en' ? ' · Playing' : ' · 播放中') : ''}`;
         nextButton.disabled =
           paused || active || !!pending || completed === effects.length || manager.Transition.IsPlaying();
         pauseButton.disabled = paused || manager.Transition.IsPlaying();
@@ -483,7 +570,11 @@ export function createTeachingSlideshow(input: {
               ),
             )
           )
-            throw new Error('原生动画被教学时间轴之外的操作推进，请重新开始放映');
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'The native animation advanced outside the teaching timeline. Restart the slideshow.'
+                : '原生动画被教学时间轴之外的操作推进，请重新开始放映',
+            );
         }
         if (pending) {
           if (
@@ -492,7 +583,11 @@ export function createTeachingSlideshow(input: {
               .flat()
               .some((effect) => !effect.isIdle())
           )
-            throw new Error('动画步骤被其他操作推进，请重新开始教学放映');
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'Another action advanced the animation. Restart the teaching slideshow.'
+                : '动画步骤被其他操作推进，请重新开始教学放映',
+            );
           if (!paused && steps[pending.index].every((effect) => effect.isAtEnd())) {
             const finished = pending;
             pending = null;
@@ -531,8 +626,10 @@ export function createTeachingSlideshow(input: {
   };
   try {
     schedule?.install();
-    api.StartDemonstration(canvas.id, input.page - 1);
-    if (!manager.Mode || manager.DemonstrationDiv !== canvas) throw new Error('原生放映未能启动');
+    if (input.retained) api.DemonstrationGoToSlide(input.page - 1);
+    else api.StartDemonstration(canvas.id, input.page - 1);
+    if (!manager.Mode || manager.DemonstrationDiv !== canvas)
+      throw new Error(getLanguage() === 'en' ? 'The native slideshow could not start.' : '原生放映未能启动');
     frame = requestAnimationFrame(check);
   } catch (error) {
     dispose();
@@ -546,6 +643,7 @@ export function createTeachingSlideshow(input: {
     next,
     pause,
     resume,
+    close,
     dispose,
   };
 }

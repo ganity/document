@@ -61,6 +61,8 @@ export function teachingStepSummary(step: Step): string {
 
 const icons = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/>',
+  warning:
+    '<path d="M10.3 4.5 2.5 18a1.5 1.5 0 0 0 1.3 2.3h16.4a1.5 1.5 0 0 0 1.3-2.3L13.7 4.5a2 2 0 0 0-3.4 0ZM12 9v4m0 3h.01"/>',
   slide: '<path d="M3 3h18M5 3v13h14V3M12 16v5m-4 0h8M10 7l5 3-5 3z"/>',
   lesson: '<rect x="5" y="5" width="16" height="15" rx="2"/><path d="M2 15V2h15m-6 7 6 3-6 3z"/>',
   continue: '<path d="m5 5 9 7-9 7zM18 5v14"/>',
@@ -172,6 +174,10 @@ export const teachingFlowStyles = `
   .deckwise-teaching-sidebar .teaching-statusbar { display:flex; align-items:center; gap:4px; padding:4px 16px 10px; flex:none; position:relative; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status] { flex:1; min-width:0; margin:0; font-size:11px; color:var(--teaching-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status][role=alert] { color:#b54735; white-space:normal; }
+  .deckwise-teaching-sidebar .teaching-media-warning { flex:none; }
+  .deckwise-teaching-sidebar .teaching-media-warning button { color:var(--text-warning,#d19838); }
+  .deckwise-teaching-sidebar .teaching-media-warning button[aria-expanded=true] { background:var(--teaching-surface); }
+  .deckwise-teaching-sidebar .teaching-media-warning-popup { position:absolute; z-index:6; top:calc(100% - 10px); inset-inline:12px; margin:0; padding:10px 12px; max-height:40vh; overflow:auto; overflow-wrap:anywhere; white-space:pre-line; border:1px solid var(--teaching-line); border-radius:8px; background:var(--background-normal,#fff); box-shadow:0 4px 12px #0003; font-size:12px; }
   .deckwise-teaching-sidebar .teaching-history { display:flex; gap:0; }
   .deckwise-teaching-sidebar .teaching-toolbar { display:flex; align-items:center; gap:2px; flex:none; }
   .deckwise-teaching-sidebar .teaching-toolbar [data-preview-command=lesson] { order:-2; }

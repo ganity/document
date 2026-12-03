@@ -261,7 +261,7 @@ async function handleCommand(message: EmbedMessage): Promise<void> {
         const nativeContext = deckwiseEditorBridge.getContext(payload.binding);
         if (
           payload.operation === 'route' &&
-          ['write', 'assessment-insert'].includes(payload.routeOperation) &&
+          ['write', 'assessment-insert', 'page-insert', 'manual-assessment-write'].includes(payload.routeOperation) &&
           payload.args?.expectedEditGeneration !== undefined &&
           (!Number.isSafeInteger(payload.args.expectedEditGeneration) ||
             payload.args.expectedEditGeneration !== nativeContext.editGeneration)
@@ -519,7 +519,13 @@ async function handleCommand(message: EmbedMessage): Promise<void> {
       }
 
       case 'document:commit-save': {
-        if (!pendingHostSave || pendingHostSave.id !== message.id || !pendingHostSave.exported) break;
+        if (!pendingHostSave) {
+          // A rejected preflight has no export to settle, so acknowledge the Host's abort.
+          if (payload.success === false && !saveOutcomeUncertain && !hasPendingEmbeddedSaveRequest())
+            reply('document:save-committed', { dirty: hasUnsavedChanges(), success: false }, message.id);
+          break;
+        }
+        if (pendingHostSave.id !== message.id || !pendingHostSave.exported) break;
         if (typeof payload.success !== 'boolean') throw new Error('Invalid save acknowledgement');
         const pending = pendingHostSave;
         pendingHostSave = null;
