@@ -24,6 +24,7 @@ export function generatedMotionBindings(
   actions: Speech[],
   objects: PreviewObject[],
   runtime: Pick<Runtime, 'nativeMotionPreset'>,
+  retainedCanvas?: HTMLElement,
 ) {
   const motions = actions.flatMap((action) =>
     action.type === 'speech'
@@ -33,7 +34,7 @@ export function generatedMotionBindings(
       : [],
   );
   if (!motions.length || actions.some((a) => a.type === 'native_animation')) return undefined;
-  const inspected = inspectTeachingAnimations(page, true);
+  const inspected = inspectTeachingAnimations(page, true, 'bound', retainedCanvas);
   if (motions.length > 200) throw new Error('Too many generated native motions');
   let stepIndex = -1;
   let previousAction: string | undefined;
@@ -84,13 +85,14 @@ export function nativeSpeechMotionSteps(
   actions: Speech[],
   objects: PreviewObject[],
   runtime: Pick<Runtime, 'nativeMotionPreset'>,
+  retainedCanvas?: HTMLElement,
 ) {
-  const native = inspectTeachingAnimations(page, true, 'native');
+  const native = inspectTeachingAnimations(page, true, 'native', retainedCanvas);
   // Imported timing is owned by the native schedule, not the legacy click-step projection.
   if (native.effects.some((effect) => effect.cTn.nodeType !== 2 && effect.cTn.nodeType !== 7)) return undefined;
   let planned: ReturnType<typeof generatedMotionBindings>;
   try {
-    planned = generatedMotionBindings(page, actions, objects, runtime);
+    planned = generatedMotionBindings(page, actions, objects, runtime, retainedCanvas);
   } catch (error) {
     if (error instanceof TeachingAnimationSyncError) return undefined;
     throw error;

@@ -48,6 +48,7 @@ vi.mock('../../lib/agent-plugin/editor-bridge', () => ({
 }));
 import { deckwisePageLineage } from '../../lib/deckwise-page-lineage';
 import { mountDeckwiseTeachingSidebar } from '../../lib/deckwise-teaching-sidebar';
+import { createTeachingSlideshow } from '../../lib/deckwise-teaching-slideshow';
 let sidebar: ReturnType<typeof mountDeckwiseTeachingSidebar>;
 let doc: Document;
 let calls: Array<{ operation: string; args: any; context: any }>;
@@ -305,16 +306,34 @@ it.each(['tts:models', 'tts:list', 'media:list'])(
     expect(calls.some((call) => /prepare|quote|submit|write/.test(call.operation))).toBe(false);
   },
 );
-it('limits recovery to one reload and reports the failed read and actual error', async () => {
-  catalogFailures.set('tts:list', ['COURSEWARE_MEDIA_AUTH_REQUIRED', 'COURSEWARE_MEDIA_AUTH_REQUIRED']);
-  await vi.waitFor(() =>
-    expect(doc.querySelector('[role=alert]')?.textContent).toContain('COURSEWARE_MEDIA_AUTH_REQUIRED'),
-  );
+it('limits recovery to one reload and groups media failures in a compact warning', async () => {
+  const reason = 'Finish or recover the current save before using editor tools.';
+  for (const operation of ['tts:models', 'tts:list', 'media:list']) catalogFailures.set(operation, [reason, reason]);
+  const warning = () => doc.querySelector<HTMLButtonElement>('.teaching-media-warning button');
+  await vi.waitFor(() => expect(warning()).toBeTruthy());
   expect(calls.filter((call) => call.operation === 'open')).toHaveLength(2);
-  expect(doc.querySelector('[role=alert]')!.textContent).toContain('语音任务');
-  expect(doc.querySelector('[role=alert]')!.textContent).not.toContain('语音服务暂不可用');
+  expect(doc.querySelector('[data-status]')?.textContent).not.toContain(reason);
+  expect(doc.querySelector('[role=alert]')).toBeNull();
+  const toggle = warning()!;
+  const details = doc.getElementById(toggle.getAttribute('aria-controls')!)!;
+  expect(details.hidden).toBe(true);
+  toggle.dispatchEvent(new Event('pointerenter'));
+  expect(details.hidden).toBe(false);
+  expect(details.textContent).toContain('语音模型、语音任务、素材列表');
+  expect(details.textContent?.split(reason)).toHaveLength(2);
+  const leave = () => toggle.parentElement!.dispatchEvent(new Event('pointerleave'));
+  leave();
+  expect(details.hidden).toBe(true);
+  toggle.click();
+  leave();
+  expect(toggle.getAttribute('aria-expanded')).toBe('true');
+  details.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  expect(toggle.getAttribute('aria-expanded')).toBe('false');
   expect(doc.querySelector('textarea')!.value).toBe('Hello');
   expect(doc.body.textContent).toContain('语音已就绪');
+  sidebar.refresh();
+  await flush();
+  expect(warning()).toBeNull();
 });
 it('keeps edits made while a voice read fails instead of reloading the form', async () => {
   heldCatalog = { operation: 'tts:list' };
@@ -327,7 +346,10 @@ it('keeps edits made while a voice read fails instead of reloading the form', as
   await flush();
   expect(calls.filter((call) => call.operation === 'open')).toHaveLength(1);
   expect(doc.querySelector('textarea')!.value).toBe('Unsaved narration');
-  expect(doc.querySelector('[role=alert]')?.textContent).toContain('Voice task read timed out');
+  doc.querySelector<HTMLButtonElement>('.teaching-media-warning button')!.click();
+  expect(doc.querySelector('.teaching-media-warning-popup:not([hidden])')?.textContent).toContain(
+    'Voice task read timed out',
+  );
 });
 it('edits and saves narration through Host while invalidating stale audio and cues', async () => {
   await flush();
@@ -900,6 +922,25 @@ const lessonSdk = () => {
   state.refresh();
   return { native, played };
 };
+
+it('keeps the same native slideshow canvas across pages and closes it on stop', () => {
+  const { native } = lessonSdk();
+  const goToSlide = vi.fn((page: number) => {
+    native.WordControl.DemonstrationManager.SlideNum = page;
+  });
+  Object.assign(native, { DemonstrationGoToSlide: goToSlide });
+  const callbacks = { onReady: vi.fn(), onExit: vi.fn(), onError: vi.fn() };
+  const first = createTeachingSlideshow({ doc, page: 1, ...callbacks });
+  first.dispose(true);
+  const second = createTeachingSlideshow({ doc, page: 2, retained: first, ...callbacks });
+  expect(second.canvas).toBe(first.canvas);
+  expect(second.surface.dataset.teachingPage).toBe('2');
+  expect(native.StartDemonstration).toHaveBeenCalledTimes(1);
+  expect(goToSlide).toHaveBeenCalledWith(1);
+  second.dispose();
+  expect(second.surface.isConnected).toBe(false);
+  expect(native.WordControl.DemonstrationManager.Mode).toBe(false);
+});
 it.each([false, true])('keeps native preparation open when a TTS status poll is pending (%s)', async (inFlight) => {
   await flush();
   sidebar.dispose();
@@ -936,6 +977,7 @@ it.each([1, 2])('plays every native page and restores starting page %s without w
     state.refresh();
     await flush();
   }
+  calls.length = 0;
   click('放映整课教学');
   await vi.advanceTimersByTimeAsync(32);
   expect(
@@ -945,14 +987,14 @@ it.each([1, 2])('plays every native page and restores starting page %s without w
   played[0].onComplete();
   await vi.advanceTimersByTimeAsync(32);
   expect(played.map((input) => input.pageId)).toEqual(['p1', 'p2']);
-  expect(calls.some((call) => call.operation === 'tts:models' && call.context.page === 2)).toBe(true);
-  expect(calls.some((call) => call.operation === 'media:list' && call.context.page === 2)).toBe(true);
+  expect(calls.some((call) => ['tts:models', 'tts:list', 'media:list'].includes(call.operation))).toBe(false);
   expect(calls.filter((call) => call.operation === 'tts:preview').map((call) => call.context.page)).toEqual([1, 2]);
   played[1].onComplete();
   await vi.advanceTimersByTimeAsync(32);
   expect(doc.querySelector('[data-teaching-lesson]')).toBeNull();
   expect(doc.querySelector('[data-status]')!.textContent).toBe('整课教学放映完成');
   expect(state.context.page).toBe(initialPage);
+  expect(calls.some((call) => call.operation === 'media:list' && call.context.page === initialPage)).toBe(true);
   expect(native.StartDemonstration).toHaveBeenCalledTimes(2);
   expect(doc.querySelector('textarea')!.disabled).toBe(false);
   expect([...doc.querySelectorAll('button')].find((node) => node.textContent === '绑定本页 PPT 动画')!.disabled).toBe(

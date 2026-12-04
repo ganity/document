@@ -13,9 +13,20 @@ export type SdkEditorApi = {
   asc_removeRestriction?: (value: number) => void;
   /** Presentation editor: show/hide the slide thumbnails panel. */
   ShowThumbnails?: (visible: boolean) => void;
+  syncOnThumbnailsShow?: () => void;
   zoomFitToWidth?: () => void;
   /** word and slide: recompute the canvas geometry after the chrome changed. */
-  WordControl?: { OnResize?: () => void };
+  WordControl?: {
+    OnResize?: () => void;
+    Width?: number;
+    onSplitterResize?: (skipResize?: boolean) => void;
+    splitters?: {
+      position: number;
+      initialPosition: number;
+      savedPosition: number;
+      setLimits(min: number, max: number): void;
+    }[];
+  };
   /** The spreadsheet editor's equivalent (it has no WordControl). */
   asc_Resize?: () => void;
   /** Presentation editor: the notes pane, with its getter. */

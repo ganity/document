@@ -77,7 +77,7 @@ test('DeckWise generates an art image, retains its parameters on reopen and repl
       );
     });
     document.querySelector('#status')!.textContent = 'loading module';
-    frame.src = '/module.html?deckwise=1';
+    frame.src = '/module.html?deckwise=1&locale=zh-CN';
   });
   await expect(page.locator('#status')).toHaveText('ready', { timeout: 30_000 });
   await expect(page.locator('body')).toHaveAttribute('data-module-ready', 'true', { timeout: 30000 });

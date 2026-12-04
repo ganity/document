@@ -1,3 +1,4 @@
+import { getLanguage } from '@ranuts/shared/i18n';
 import { hasNativeTeaching, nativeTeachingTarget } from './deckwise-native-teaching';
 import type { SpeechTrigger } from './deckwise-teaching-animation-bindings';
 import { getEditorApi } from './agent-plugin/editor-bridge';
@@ -122,14 +123,24 @@ export function teachingShapes<T extends { group?: unknown; spTree?: T[] }>(tree
 export function attentionTarget(tree: Shape[], objects: PreviewObject[], id: string): Shape {
   if (hasNativeTeaching()) {
     const shape = nativeTeachingTarget(id, tree) as Shape | undefined;
-    if (!shape || !teachingShapes(tree).includes(shape)) throw new Error('提示对象已删除或不在当前页');
+    if (!shape || !teachingShapes(tree).includes(shape))
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'The cue target was deleted or is on a different slide.'
+          : '提示对象已删除或不在当前页',
+      );
     return shape;
   }
   const matches = objects.filter(
     (o) =>
       o.objectId === id && o.status === 'mapped' && o.effectTargetEligible && (o.sourceShapeId || o.sourceObjectName),
   );
-  if (matches.length !== 1) throw new Error('提示对象缺少当前映射，请保存并重新打开 PPT');
+  if (matches.length !== 1)
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'The cue target could not be matched. Save and reopen the presentation.'
+        : '提示对象缺少当前映射，请保存并重新打开 PPT',
+    );
   const proof = matches[0];
   const nativeIdentity = deckwisePageLineage.hasSourceIdentity();
   if (
@@ -137,24 +148,38 @@ export function attentionTarget(tree: Shape[], objects: PreviewObject[], id: str
     proof.sourceObjectName &&
     objects.filter((o) => o.status === 'mapped' && o.sourceObjectName === proof.sourceObjectName).length !== 1
   )
-    throw new Error('提示对象映射不唯一，请重新读取本页');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'The cue target matches multiple objects. Reload this slide.'
+        : '提示对象映射不唯一，请重新读取本页',
+    );
   // The native converter renumbers OOXML IDs; generated scene names survive conversion.
   const shapes = teachingShapes(tree).filter((s) => {
     if (nativeIdentity) return !!proof.sourceShapeId && deckwisePageLineage.sourceShapeId(s) === proof.sourceShapeId;
     const props = s.getUniNvProps?.()?.cNvPr;
     return proof.sourceObjectName ? props?.name === proof.sourceObjectName : String(props?.id) === proof.sourceShapeId;
   });
-  if (shapes.length !== 1) throw new Error('提示对象已删除或不再唯一，请重新选择目标');
+  if (shapes.length !== 1)
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'The cue target is missing or matches multiple objects. Select a target again.'
+        : '提示对象已删除或不再唯一，请重新选择目标',
+    );
   return shapes[0];
 }
 
 /** Resolve selected native objects through the same identity proof as canvas previews. */
 export function selectedAttentionTargets(tree: Shape[], selected: Shape[], objects: PreviewObject[]): string[] {
   if (!selected.length || selected.length > 200 || new Set(selected).size !== selected.length)
-    throw new Error('请先在画布上选择 1–200 个教学对象');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'Select 1–200 teaching objects on the canvas first.'
+        : '请先在画布上选择 1–200 个教学对象',
+    );
   const native = hasNativeTeaching();
   return selected.map((shape) => {
-    if (!teachingShapes(tree).includes(shape)) throw new Error('请选择当前页的教学对象');
+    if (!teachingShapes(tree).includes(shape))
+      throw new Error(getLanguage() === 'en' ? 'Select a teaching object on this slide.' : '请选择当前页的教学对象');
     const matches = objects.filter((object) => {
       if (native) return nativeTeachingTarget(object.objectId, tree) === shape;
       if (object.status !== 'mapped' || !object.effectTargetEligible) return false;
@@ -166,7 +191,11 @@ export function selectedAttentionTargets(tree: Shape[], selected: Shape[], objec
         : !!object.sourceShapeId && String(props?.id) === object.sourceShapeId;
     });
     if (matches.length !== 1 || attentionTarget(tree, objects, matches[0].objectId) !== shape)
-      throw new Error('选中对象缺少唯一的教学映射，请保存并重新读取本页');
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'The selection could not be matched to one teaching object. Save and reload this slide.'
+          : '选中对象缺少唯一的教学映射，请保存并重新读取本页',
+      );
     return matches[0].objectId;
   });
 }
@@ -227,7 +256,12 @@ export async function createTeachingAttentionPreview(input: {
   onError(error: Error): void;
   slideshow?: HTMLElement;
 }) {
-  if (hasUnsavedChanges() && !hasNativeTeaching()) throw new Error('请先保存并重新打开 PPT，再预览教学提示');
+  if (hasUnsavedChanges() && !hasNativeTeaching())
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'Save and reopen the presentation before previewing the teaching cue.'
+        : '请先保存并重新打开 PPT，再预览教学提示',
+    );
   const shared = await loadTeachingPreviewRuntime();
   const api = getEditorApi() as any;
   const logic = api?.WordControl?.m_oLogicDocument;
@@ -240,8 +274,17 @@ export async function createTeachingAttentionPreview(input: {
       `Native preview unavailable: slide=${!!slide}, coordinates=${!!drawing?.ConvertCoordsToCursor3}, viewport=${!!viewport}`,
     );
   if (deckwisePageLineage.context()?.sourceSha256 !== input.sourceSha256)
-    throw new Error('页面来源已变化，请保存并重新打开当前 PPT 后预览教学提示');
-  if (hasUnsavedChanges() && !hasNativeTeaching()) throw new Error('请先保存并重新打开 PPT，再预览教学提示');
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'The source slide changed. Save and reopen the presentation to preview the teaching cue.'
+        : '页面来源已变化，请保存并重新打开当前 PPT 后预览教学提示',
+    );
+  if (hasUnsavedChanges() && !hasNativeTeaching())
+    throw new Error(
+      getLanguage() === 'en'
+        ? 'Save and reopen the presentation before previewing the teaching cue.'
+        : '请先保存并重新打开 PPT，再预览教学提示',
+    );
   const layer = input.doc.createElement('div');
   layer.dataset.teachingPreview = '';
   layer.setAttribute('aria-hidden', 'true');
@@ -269,7 +312,7 @@ export async function createTeachingAttentionPreview(input: {
           : api.getCurrentPage() !== input.page - 1 || api.isSlideShow?.()) ||
         deckwisePageLineage.context()?.sourceSha256 !== input.sourceSha256
       )
-        throw new Error('教学预览页面已变化');
+        throw new Error(getLanguage() === 'en' ? 'The teaching preview slide changed.' : '教学预览页面已变化');
       const supported = cues.filter((c) => ['highlight', 'spotlight'].includes(c.effect.type));
       const ids = supported.flatMap((c) =>
         c.effect.type === 'highlight'
@@ -299,7 +342,11 @@ export async function createTeachingAttentionPreview(input: {
         );
         for (const t of g.targets) {
           if (identities.has(t.id) && identities.get(t.id) !== t.shape)
-            throw new Error('提示对象已替换，请重新读取本页');
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'The cue target was replaced. Reload this slide.'
+                : '提示对象已替换，请重新读取本页',
+            );
           identities.set(t.id, t.shape);
         }
         const drawer = input.slideshow && slide.getAnimationPlayer()?.animationDrawer;

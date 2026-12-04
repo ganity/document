@@ -1167,10 +1167,33 @@ describe('embed-api', () => {
       expect(guard.hasUnsavedChanges()).toBe(false);
     });
 
+    it('acknowledges a failed save before export and allows the host to retry', async () => {
+      const { guard } = await setup();
+      await dispatchMessage({
+        type: 'document:save',
+        id: 'rejected-before-export',
+        payload: { requireHostCommit: true, targetExt: 'XLSX' },
+      });
+      expectMessagePosted(postMessageSpy, 'document:error', 'rejected-before-export');
+      expect(mockRequestSaveDocument).not.toHaveBeenCalled();
+      await ack('rejected-before-export', false);
+      expectMessagePosted(postMessageSpy, 'document:save-committed', 'rejected-before-export', {
+        success: false,
+        dirty: true,
+      });
+      expect(guard.hasUnsavedChanges()).toBe(true);
+      await save('retry');
+      expectMessagePosted(postMessageSpy, 'document:saved', 'retry');
+      await ack('retry', true);
+      expect(guard.hasUnsavedChanges()).toBe(false);
+    });
+
     it('requires reopening after uncertain export failure so a late SDK stream cannot satisfy a retry', async () => {
       const { guard } = await setup();
       mockRequestSaveDocument.mockRejectedValueOnce(new Error('Export timed out'));
       await save('timeout');
+      await ack('timeout', false);
+      expect(postedPayloads(postMessageSpy, 'document:save-committed', 'timeout')).toEqual([]);
       await save('unsafe-retry');
       expect(mockRequestSaveDocument).toHaveBeenCalledOnce();
       expect(guard.hasUnsavedChanges()).toBe(true);

@@ -10,6 +10,13 @@ import { getReadonlyMode } from './onlyoffice/readonly';
 import { getEditorApi } from './agent-plugin/editor-bridge';
 import { deckwisePageLineage } from './deckwise-page-lineage';
 import {
+  manualAssessmentCheckpoint,
+  manualAssessmentProjection,
+  manualQuizOptionLabel,
+  type ManualAssessment,
+} from './deckwise-manual-assessment';
+import { getLanguage } from '@ranuts/shared/i18n';
+import {
   insertNativeTeachingAssessment,
   replaceNativeAssessments,
   assertNativeTeachingAnimations,
@@ -21,6 +28,7 @@ import {
   nativeTeachingObjects,
   adoptNativeTeachingAudio,
   confirmNativeTeachingPage,
+  retainNativeTeachingObject,
 } from './deckwise-native-teaching';
 
 /** Return undefined only for a legacy document. Native documents never write through the legacy Host. */
@@ -36,6 +44,7 @@ export async function routeNativeTeaching(
     for (const action of current.actions) if (action.type === 'native_animation') action.sourceSha256 = sourceSha256;
   const page = teaching.pages[pageNumber - 1];
   if (!page) throw new Error('Native teaching page is unavailable');
+  const identity = teaching.identity as { pages?: Array<{ objects?: Array<{ logicalId: string }> }> } | undefined;
   const generation =
     teaching.generation && typeof teaching.generation === 'object'
       ? (teaching.generation as Record<string, unknown>)
@@ -56,6 +65,12 @@ export async function routeNativeTeaching(
     !action.response?.kind || ['discussion', 'practice', 'pbl'].includes(action.response.kind);
   // Page purpose comes from saved planning, never from a question mixed into a lecture.
   const pageRole = (p: typeof page): 'quiz' | 'checkpoint' | undefined => {
+    if (p.manualAssessment)
+      return args.manualAssessmentDraft === true || p.actions.some((action) => action.id === p.manualAssessment?.id)
+        ? p.manualAssessment.kind
+        : undefined;
+    if (p.assessmentKind === 'quiz' || p.assessmentKind === 'checkpoint') return p.assessmentKind;
+    if (p.assessmentKind === 'slide') return;
     const saved = (teaching.assessments as Record<string, unknown> | undefined)?.[p.pageId];
     const planned = Array.isArray(generation?.pages) ? generation.pages.find((g) => g?.pageId === p.pageId) : undefined;
     if (saved || planned?.quiz || planned?.teaching?.pageType === 'quiz') return 'quiz';
@@ -87,8 +102,10 @@ export async function routeNativeTeaching(
   };
   const interactionCanvas = (p: typeof page, number: number, checkpoint: any) => {
     const objects = nativeTeachingObjects(number);
-    const targets = objects.filter(
-      ({ nativeShape }) => readPresentationShapeText(nativeShape).trim() === String(checkpoint?.question ?? '').trim(),
+    const targets = objects.filter(({ nativeShape, objectId }) =>
+      p.manualAssessment
+        ? objectId === p.manualAssessment.questionObjectId
+        : readPresentationShapeText(nativeShape).trim() === String(checkpoint?.question ?? '').trim(),
     );
     const text = targets.length === 1 ? targets[0] : undefined;
     const canvas = {
@@ -117,7 +134,7 @@ export async function routeNativeTeaching(
   };
   const assessment = () => ({
     nativeTeaching: true,
-    readOnly: getReadonlyMode(),
+    readOnly: getReadonlyMode() || !!page.locked,
     sourceSha256,
     canvas: {
       width: 1000,
@@ -134,8 +151,16 @@ export async function routeNativeTeaching(
       stage: { id: teaching.documentId, name: String(teaching.title ?? 'Teaching'), createdAt: 0, updatedAt: 0 },
       createdAt: new Date(0).toISOString(),
       scenes: teaching.pages.map((p, index) => {
-        let checkpoint = pageRole(p)
-          ? p.actions.find((a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary')
+        let checkpoint: (typeof p.actions)[number] | undefined = pageRole(p)
+          ? (p.actions.find(
+              (a) =>
+                a.type === 'interaction_checkpoint' &&
+                a.checkpointKind === 'chapter_summary' &&
+                (!p.manualAssessment || a.id === p.manualAssessment.id),
+            ) ??
+            (p.manualAssessment && args.manualAssessmentDraft === true
+              ? manualAssessmentCheckpoint(p.pageId, p.manualAssessment)
+              : undefined))
           : undefined;
         const details = (teaching.checkpointDetails as Record<string, any> | undefined)?.[p.pageId];
         if (checkpoint && details?.actionId === checkpoint.id)
@@ -149,8 +174,8 @@ export async function routeNativeTeaching(
           };
         const response = checkpoint?.response as any;
         const reference = checkpoint?.referenceAnswer as any;
-        const content =
-          (teaching.assessments as Record<string, unknown> | undefined)?.[p.pageId] ??
+        const quiz =
+          (teaching.assessments as Record<string, any> | undefined)?.[p.pageId] ??
           (Array.isArray(generation?.pages) ? generation.pages.find((g) => g?.pageId === p.pageId)?.quiz : undefined) ??
           (checkpoint
             ? {
@@ -201,6 +226,21 @@ export async function routeNativeTeaching(
               }
             : undefined;
         const interaction = discussion ? interactionCanvas(p, index + 1, checkpoint) : undefined;
+        const content =
+          p.manualAssessment?.kind === 'quiz' &&
+          quiz.type === 'quiz' &&
+          identity?.pages?.[index]?.objects?.some((object) => object.logicalId === p.manualAssessment?.optionsObjectId)
+            ? {
+                ...quiz,
+                questions: quiz.questions.map((q: any) => ({
+                  ...q,
+                  options: q.options?.map((o: { label: string; value: string }) => ({
+                    ...o,
+                    label: manualQuizOptionLabel(o.label, o.value),
+                  })),
+                })),
+              }
+            : quiz;
         const actualContent = discussion ? { type: 'slide', canvas: interaction!.canvas } : content;
         return {
           id: p.pageId,
@@ -304,7 +344,16 @@ export async function routeNativeTeaching(
         projection.next?.slideId !== p.pageId
       )
         throw new Error('Invalid native Quiz projection');
-      changes.push(await prepareQuizProjection(projection));
+      const targets = p.manualAssessment?.kind === 'quiz' ? nativeTeachingObjects(projection.page) : [];
+      const anchor = targets.find((target) => target.objectId === p.manualAssessment?.questionObjectId);
+      if (p.manualAssessment?.kind === 'quiz' && !anchor) throw new Error('Quiz question binding changed');
+      changes.push(
+        await prepareQuizProjection({
+          ...projection,
+          questionObjectName: anchor?.name,
+          onReplace: anchor ? retainNativeTeachingObject : undefined,
+        }),
+      );
     }
     for (const scene of (args.classroom as any).scenes) {
       const index = teaching.pages.findIndex((p) => p.pageId === scene.id);
@@ -318,9 +367,15 @@ export async function routeNativeTeaching(
           if (!id || scene.metadata?.nativeQuestionElementId !== id) throw new Error('Question text binding changed');
           const object = nativeTeachingObjects(index + 1).find((o) => o.objectId === id);
           if (!object) throw new Error('Question text binding changed');
-          changes.push(
-            prepareAssessmentText(index + 1, object.nativeShape, String(previous.question), action.question),
-          );
+          const template = teaching.pages[index].manualAssessment;
+          const placeholder =
+            template &&
+            !previous.question &&
+            manualAssessmentProjection(scene.id, template).elements.find(
+              (element) => element.id === `${scene.id}_question`,
+            );
+          const beforeText = placeholder && 'content' in placeholder ? placeholder.content : String(previous.question);
+          changes.push(prepareAssessmentText(index + 1, object.nativeShape, beforeText, action.question));
         }
     }
     if (readNativeTeaching()?.revision !== teaching.revision || getReadonlyMode())
@@ -464,10 +519,142 @@ export async function routeNativeTeaching(
     nativeTeachingHistory(operation === 'undo');
     return routeNativeTeaching('open', {}, pageNumber);
   }
+  if (operation === 'page-insert') {
+    const kind = args.kind;
+    if (kind !== 'slide' && kind !== 'quiz' && kind !== 'checkpoint') throw new Error('Invalid teaching page type');
+    const pageId = crypto.randomUUID();
+    const manualAssessment: ManualAssessment | undefined =
+      kind === 'slide'
+        ? undefined
+        : {
+            id: crypto.randomUUID(),
+            kind,
+            locale: getLanguage() === 'en' ? 'en' : 'zh',
+            questionObjectId: kind === 'quiz' ? `${pageId}_q0_question` : `${pageId}_question`,
+            ...(kind === 'quiz' ? { optionsObjectId: `${pageId}_options` } : {}),
+          };
+    const change = prepareAssessmentInsertion(
+      pageNumber - 1,
+      manualAssessment && manualAssessmentProjection(pageId, manualAssessment),
+    );
+    insertNativeTeachingAssessment({
+      documentId: teaching.documentId,
+      expectedRevision: teaching.revision,
+      afterPageId: page.pageId,
+      pageId,
+      actions: [],
+      manualAssessment,
+      change,
+    });
+    return routeNativeTeaching('open', { manualAssessmentDraft: args.manualAssessmentDraft }, pageNumber + 1);
+  }
+  if (operation === 'manual-assessment-write') {
+    const template = page.manualAssessment;
+    const question = typeof args.question === 'string' ? args.question.replace(/\r\n?/g, '\n').trim() : '';
+    const reference = typeof args.reference === 'string' ? args.reference.trim() : '';
+    const points = args.keyPoints ?? [];
+    if (
+      !template ||
+      page.locked ||
+      getReadonlyMode() ||
+      !question ||
+      question.length > 500 ||
+      reference.length > 4000 ||
+      !Array.isArray(points) ||
+      points.length > 8 ||
+      points.some((item) => typeof item !== 'string' || !item.trim() || item.length > 1000)
+    )
+      throw new Error('Invalid teaching question');
+    const isQuiz = template.kind === 'quiz';
+    const options = Array.isArray(args.options)
+      ? args.options.map((option, index) =>
+          typeof option === 'string' ? manualQuizOptionLabel(option.trim(), String.fromCharCode(65 + index)) : '',
+        )
+      : [];
+    const answer = Number.isInteger(args.answer) ? Number(args.answer) : -1;
+    if (
+      isQuiz &&
+      (options.length < 2 ||
+        options.length > 4 ||
+        options.some((option) => !option || option.length > 150 || /[\r\n]/.test(option)) ||
+        new Set(options).size !== options.length ||
+        answer < 0 ||
+        answer >= options.length)
+    )
+      throw new Error('Enter two to four different options and choose a correct answer');
+    if (!isQuiz && !reference) throw new Error('Enter a reference answer');
+    const key = (i: number) => String.fromCharCode(65 + i);
+    const optionText = options.map((option, index) => `${key(index)}. ${option}`).join('\n');
+    const checkpoint = {
+      ...manualAssessmentCheckpoint(page.pageId, template),
+      question,
+      response: {
+        kind: isQuiz ? 'single' : 'discussion',
+        options: isQuiz ? options : [],
+        answerIndices: isQuiz ? [answer] : [],
+      },
+      referenceAnswer: { summary: reference, keyPoints: points },
+      context: { chapterSummary: reference || question, sourceSceneIds: [page.pageId] },
+    };
+    const previous = page.actions.find((action) => action.id === template.id);
+    const oldResponse = previous?.response as { options?: string[] } | undefined;
+    const oldReading = [
+      previous?.question,
+      ...(oldResponse?.options ?? []).map((option, index) => `${key(index)}. ${option}`),
+    ].join('\n');
+    const reading = isQuiz ? `${question}\n${optionText}` : question;
+    const actions = page.actions.map((action) =>
+      action === previous
+        ? checkpoint
+        : previous && action.type === 'speech' && action.text === oldReading
+          ? { ...action, text: reading }
+          : action,
+    );
+    if (!previous) actions.push(checkpoint);
+    const objects = nativeTeachingObjects(pageNumber);
+    const replacements = [[template.questionObjectId, question]];
+    if (template.optionsObjectId) replacements.push([template.optionsObjectId, optionText]);
+    const changes = replacements.flatMap(([id, text]) => {
+      const object = objects.find((shape) => shape.objectId === id);
+      if (!object) throw new Error('Question text binding changed');
+      const shape = object.nativeShape;
+      const before = readPresentationShapeText(shape).trim();
+      return before === text ? [] : [prepareAssessmentText(pageNumber, shape, before, text)];
+    });
+    const quiz = isQuiz
+      ? {
+          type: 'quiz',
+          interactionMode: 'classroom_instant_feedback',
+          questions: [
+            {
+              id: template.id,
+              type: 'single',
+              question,
+              options: options.map((label, index) => ({ value: key(index), label })),
+              answer: [key(answer)],
+              hasAnswer: true,
+              points: 1,
+              referenceAnswer: reference,
+              analysis: reference,
+              keyPoints: points,
+            },
+          ],
+        }
+      : undefined;
+    replaceNativeTeachingPage({
+      documentId: teaching.documentId,
+      expectedRevision: teaching.revision,
+      pageId: page.pageId,
+      actions,
+      assessment: { quiz, changes },
+    });
+    return routeNativeTeaching('open', {}, pageNumber);
+  }
   if (operation === 'assessment-insert') {
-    if (args.viewId !== teaching.documentId + '.' + page.pageId) throw new Error('Native teaching view changed');
+    if (args.viewId !== teaching.documentId + '.' + page.pageId || !args.enrichment)
+      throw new Error('Native teaching view changed');
     const projection = args.projection as AssessmentProjection;
-    if (projection?.slideId !== args.pageId) throw new Error('Assessment projection identity changed');
+    if (!projection || projection.slideId !== args.pageId) throw new Error('Assessment projection identity changed');
     const change = prepareAssessmentInsertion(pageNumber - 1, projection);
     insertNativeTeachingAssessment({
       documentId: teaching.documentId,

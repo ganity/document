@@ -1,17 +1,25 @@
 import { isCoursewareEnrichment, type CoursewareEnrichment } from './deckwise-teaching-enrichment';
 import { readPresentationShapeText } from './agent-plugin/slide-text-read';
-import { trackTeachingSlideCopy } from './onlyoffice/guards/slide-teaching-copy';
+import { trackTeachingSlideClipboard, trackTeachingSlideCopy } from './onlyoffice/guards/slide-teaching-copy';
 import { importedSlideShapeId } from './onlyoffice/guards/slide-source-identity';
 import { getEditorApi } from './agent-plugin/editor-bridge';
 import { sequenceSpeechFocus } from './deckwise-speech-focus-timeline';
 import { prepareNativeTeachingMotions, type SpeechMotionOwners } from './deckwise-native-teaching-motions';
 import { getReadonlyMode } from './onlyoffice/readonly';
 import { markDocumentDirty } from './unsaved-guard';
+import { manualAssessmentCheckpoint, type ManualAssessment } from './deckwise-manual-assessment';
 
 export const NATIVE_MEDIA_NAMESPACE = 'urn:deckwise:native-teaching-media:1';
 export const NATIVE_TEACHING_NAMESPACE = 'urn:deckwise:native-teaching:1';
 type Action = { id: string; type: string; [key: string]: unknown };
-type Page = { pageId: string; locked: boolean; actions: Action[]; reviewState?: 'review' | 'ready' };
+type Page = {
+  pageId: string;
+  locked: boolean;
+  actions: Action[];
+  reviewState?: 'review' | 'ready';
+  assessmentKind?: 'slide' | 'quiz' | 'checkpoint';
+  manualAssessment?: ManualAssessment;
+};
 export type NativeTeaching = {
   schemaVersion: 'deckwise-native-teaching/1';
   documentId: string;
@@ -21,18 +29,24 @@ export type NativeTeaching = {
   media: Array<{ id: string; sha256: string; mimeType: string; byteLength: number; durationMs: number; data?: string }>;
   [key: string]: unknown;
 };
-type Part = { GetXml(): string; Delete(): void };
+type Part = { GetXml(): string; GetNodes(path: string): Array<{ SetXml(xml: string): void }>; Delete(): void };
 type Parts = { GetAll(): Part[]; GetByNamespace(namespace: string): Part[]; Add(xml: string): Part };
 const decoded = new Map<string, NativeTeaching | undefined>();
 type Logic = { StartAction(description: number): void; FinalizeAction(): void };
 
-function session(): { parts: Parts; logic: Logic; description: number; history?: { TurnOff(): void; TurnOn(): void } } {
+function session(): {
+  parts: Parts;
+  logic: Logic;
+  description: number;
+  common?: Parameters<typeof trackTeachingSlideClipboard>[0] & { History?: { TurnOff(): void; TurnOn(): void } };
+  history?: { TurnOff(): void; TurnOn(): void };
+} {
   const api = getEditorApi() as unknown as { WordControl?: { m_oLogicDocument?: Logic } } | null;
   for (const frame of document.querySelectorAll<HTMLIFrameElement>('iframe')) {
     const scope = frame.contentWindow as unknown as {
       editor?: unknown;
       AscBuilder?: { ApiCustomXmlParts?: new (logic: Logic) => Parts };
-      AscCommon?: { History?: { TurnOff(): void; TurnOn(): void } };
+      AscCommon?: ReturnType<typeof session>['common'];
       AscDFH?: { historydescription_Document_ApiBuilder?: number };
     } | null;
     if (scope?.editor !== api || !api?.WordControl?.m_oLogicDocument || !scope?.AscBuilder?.ApiCustomXmlParts) continue;
@@ -43,6 +57,7 @@ function session(): { parts: Parts; logic: Logic; description: number; history?:
       parts: new scope.AscBuilder.ApiCustomXmlParts(logic),
       logic,
       description,
+      common: scope.AscCommon,
       history: scope.AscCommon?.History,
     };
   }
@@ -77,6 +92,15 @@ function decode(part: Part): NativeTeaching | undefined {
         typeof p === 'object' &&
         typeof p.pageId === 'string' &&
         typeof p.locked === 'boolean' &&
+        (p.manualAssessment === undefined ||
+          (typeof p.manualAssessment?.id === 'string' &&
+            /^[\w.-]{1,128}$/.test(p.manualAssessment.id) &&
+            ['quiz', 'checkpoint'].includes(p.manualAssessment.kind) &&
+            ['en', 'zh'].includes(p.manualAssessment.locale) &&
+            typeof p.manualAssessment.questionObjectId === 'string' &&
+            (p.manualAssessment.kind === 'quiz'
+              ? typeof p.manualAssessment.optionsObjectId === 'string'
+              : p.manualAssessment.optionsObjectId === undefined))) &&
         Array.isArray(p.actions) &&
         p.actions.length <= 1000 &&
         p.actions.every((a) => a && typeof a === 'object' && typeof a.id === 'string' && typeof a.type === 'string') &&
@@ -154,6 +178,7 @@ export function replaceNativeTeachingPage(
     actions: Action[];
     enrichment?: CoursewareEnrichment;
     semantics?: Array<{ objectId: string; role: string; aliases: string[]; text: string; teachingTarget: boolean }>;
+    assessment?: { quiz?: unknown; changes: Array<{ apply(): void; restore(): void }> };
   },
   generatedTimeline = false,
 ) {
@@ -181,6 +206,14 @@ export function replaceNativeTeachingPage(
     next.enrichment = structuredClone(input.enrichment);
   }
   const actions = structuredClone(input.actions);
+  const questionId = page.manualAssessment?.id;
+  if (
+    questionId &&
+    !input.assessment &&
+    JSON.stringify(actions.find((a) => a.id === questionId)) !==
+      JSON.stringify(page.actions.find((a) => a.id === questionId))
+  )
+    throw new Error('Edit this question in the assessment editor');
   for (const action of actions) {
     const previous = page.actions.find((a) => a.id === action.id);
     if (action.type === 'speech' && previous?.text !== action.text) {
@@ -242,15 +275,38 @@ export function replaceNativeTeachingPage(
   }
   changed.actions = actions;
   changed.reviewState = 'review';
-  return commitNativeTeaching(next, true, undefined, () =>
-    prepareNativeTeachingMotions(
+  if (input.assessment?.quiz)
+    next.assessments = {
+      ...((current.assessments ?? {}) as object),
+      [input.pageId]: structuredClone(input.assessment.quiz),
+    };
+  return commitNativeTeaching(next, true, undefined, () => {
+    const timing = prepareNativeTeachingMotions(
       current.pages.findIndex((p) => p.pageId === input.pageId) + 1,
       actions,
       page.actions,
       nativeTeachingTarget,
       pageMotionOwners(next, input.pageId),
-    ),
-  );
+    );
+    if (!input.assessment) return timing;
+    const applied: Array<{ restore(): void }> = [];
+    return {
+      apply() {
+        timing?.apply();
+        for (const change of input.assessment!.changes) {
+          applied.push(change);
+          change.apply();
+        }
+      },
+      restore() {
+        try {
+          for (const change of applied.reverse()) change.restore();
+        } finally {
+          timing?.restore();
+        }
+      },
+    };
+  });
 }
 
 /** Add an exact background crop and its effects in the same native transaction. */
@@ -372,14 +428,15 @@ export function replaceNativeTeachingRegion(input: {
   }));
 }
 
-/** Insert one independent assessment; visible content, answer data and source binding share one Undo action. */
+/** Insert one teaching page; the native slide and teaching data share one Undo action. */
 export function insertNativeTeachingAssessment(input: {
   documentId: string;
   expectedRevision: string;
   afterPageId: string;
   pageId: string;
   actions: Action[];
-  enrichment: CoursewareEnrichment;
+  enrichment?: CoursewareEnrichment;
+  manualAssessment?: ManualAssessment;
   quiz?: unknown;
   change: { assertCurrent(): void; apply(): LiveSlide; restore(): void };
 }) {
@@ -389,8 +446,9 @@ export function insertNativeTeachingAssessment(input: {
     !current ||
     current.documentId !== input.documentId ||
     current.revision !== input.expectedRevision ||
-    !current.enrichment ||
-    JSON.stringify(current.enrichment.originalPages) !== JSON.stringify(input.enrichment.originalPages)
+    (input.enrichment !== undefined &&
+      (!current.enrichment ||
+        JSON.stringify(current.enrichment.originalPages) !== JSON.stringify(input.enrichment.originalPages)))
   )
     throw new Error('Teaching or original page identity changed');
   const after = current.pages.findIndex((p) => p.pageId === input.afterPageId);
@@ -400,7 +458,7 @@ export function insertNativeTeachingAssessment(input: {
     current.pages.length >= 100 ||
     current.pages.some((p) => p.pageId === input.pageId) ||
     !/^[\w.-]{1,128}$/.test(input.pageId) ||
-    !isCoursewareEnrichment(input.enrichment) ||
+    (input.enrichment !== undefined && !isCoursewareEnrichment(input.enrichment)) ||
     !Array.isArray(input.actions) ||
     input.actions.length > 10 ||
     input.actions.some((a) => !a || typeof a.id !== 'string' || !['speech', 'interaction_checkpoint'].includes(a.type))
@@ -410,13 +468,21 @@ export function insertNativeTeachingAssessment(input: {
   const next: NativeTeaching = {
     ...current,
     pages: structuredClone(current.pages),
-    enrichment: structuredClone(input.enrichment),
+    ...(input.enrichment ? { enrichment: structuredClone(input.enrichment) } : {}),
   };
   next.pages.splice(after + 1, 0, {
     pageId: input.pageId,
     locked: false,
     reviewState: 'review',
     actions: structuredClone(input.actions),
+    ...(input.manualAssessment
+      ? {
+          manualAssessment: input.manualAssessment,
+          assessmentKind: input.manualAssessment.kind,
+        }
+      : input.enrichment
+        ? {}
+        : { assessmentKind: 'slide' }),
   });
   if (input.quiz)
     next.assessments = { ...((current.assessments ?? {}) as object), [input.pageId]: structuredClone(input.quiz) };
@@ -425,6 +491,15 @@ export function insertNativeTeachingAssessment(input: {
       const slide = input.change.apply();
       if (!live) throw new Error('Native page identity is unavailable');
       live.pages.set(slide, input.pageId);
+      if (input.manualAssessment) {
+        const { questionObjectId, optionsObjectId } = input.manualAssessment;
+        const shapes = slideShapes(slide);
+        for (const logicalId of optionsObjectId ? [questionObjectId, optionsObjectId] : [questionObjectId]) {
+          const shape = shapes.find((entry) => entry.getUniNvProps?.()?.cNvPr?.name === logicalId);
+          if (!shape) throw new Error('Question text binding changed');
+          live.objects.set(shape, { logicalId, type: 'shape' });
+        }
+      }
     },
     restore() {
       input.change.restore();
@@ -486,6 +561,22 @@ export function replaceNativeAssessments(input: {
     if (!input.changedPageIds.includes(scene.id)) return;
     if (page.locked) throw new Error('Teaching page locked');
     if (scene.title !== undefined && typeof scene.title !== 'string') throw new Error('Invalid assessment title');
+    const template = page.manualAssessment;
+    if (
+      template &&
+      (template.kind === 'quiz'
+        ? scene.content.type !== 'quiz' || scene.content.questions[0]?.id !== template.id
+        : scene.content.type !== 'slide' ||
+          !scene.actions?.some(
+            (action) =>
+              action.id === template.id &&
+              action.type === 'interaction_checkpoint' &&
+              action.checkpointKind === 'chapter_summary',
+          ))
+    )
+      throw new Error('Native question identity changed');
+    if (template && !page.actions.some((action) => action.id === template.id))
+      page.actions.push(manualAssessmentCheckpoint(page.pageId, template));
     for (const speech of scene.actions ?? [])
       if (speech.type === 'speech') {
         if (typeof speech.text !== 'string' || speech.text.length > 32000 || !speech.id)
@@ -502,7 +593,11 @@ export function replaceNativeAssessments(input: {
 
     if (scene.content.type !== 'quiz') {
       for (const action of scene.actions ?? [])
-        if (action.type === 'interaction_checkpoint' && action.checkpointKind === 'chapter_summary') {
+        if (
+          action.type === 'interaction_checkpoint' &&
+          action.checkpointKind === 'chapter_summary' &&
+          (!template || action.id === template.id)
+        ) {
           const old = page.actions.find((a) => a.id === action.id && a.type === action.type);
           if (!old) throw new Error('Native checkpoint identity changed');
           const reference = action.referenceAnswer as { summary: string; keyPoints: string[]; label?: string };
@@ -520,10 +615,13 @@ export function replaceNativeAssessments(input: {
     }
     if (scene.content.questions.length !== 1) throw new Error('Native assessment requires one question per page');
     const q = scene.content.questions[0];
-    if (!page.actions.some((a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary'))
-      throw new Error('Native question missing');
+    const isQuestion = (a: Action) =>
+      a.type === 'interaction_checkpoint' &&
+      a.checkpointKind === 'chapter_summary' &&
+      (!template || a.id === template.id);
+    if (!page.actions.some(isQuestion)) throw new Error('Native question missing');
     page.actions = page.actions.map((a) =>
-      a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary'
+      isQuestion(a)
         ? {
             ...a,
             chapterTitle: scene.title ?? a.chapterTitle,
@@ -543,9 +641,7 @@ export function replaceNativeAssessments(input: {
           }
         : a,
     );
-    const oldQuestion = current.pages[index].actions.find(
-      (a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary',
-    );
+    const oldQuestion = current.pages[index].actions.find(isQuestion);
     const newQuestion = page.actions.find((a) => a.id === oldQuestion?.id);
     const oldResponse = oldQuestion?.response as Record<string, unknown> | undefined;
     const newResponse = newQuestion?.response as Record<string, unknown> | undefined;
@@ -614,6 +710,8 @@ function commitNativeTeaching(
   const { parts, logic, description, history } = session();
   const previous = parts.GetByNamespace(NATIVE_TEACHING_NAMESPACE).filter((p) => decode(p));
   const before = previous.map((part) => part.GetXml());
+  const carrierRoot = revise ? undefined : previous[0]?.GetNodes('/teaching')[0];
+  if (!revise && !carrierRoot) throw new Error('Missing native teaching XML root');
   const added: Part[] = [];
   const timingChange = prepareTiming?.();
   // Export identity is derived metadata, so saving must not add an extra Undo step.
@@ -624,9 +722,13 @@ function commitNativeTeaching(
     xml.documentElement.textContent = JSON.stringify(next);
     const encoded = new XMLSerializer().serializeToString(xml);
     if (encoded.length > 80 * 1024 * 1024) throw new Error('Teaching exceeds package budget');
-    if (mediaXml) added.push(parts.Add(mediaXml));
-    added.push(parts.Add(encoded));
-    previous.forEach((p) => p.Delete());
+    // An existing Undo action refers to this exact SDK part.
+    if (carrierRoot) carrierRoot.SetXml(encoded);
+    else {
+      if (mediaXml) added.push(parts.Add(mediaXml));
+      added.push(parts.Add(encoded));
+      previous.forEach((p) => p.Delete());
+    }
     timingChange?.apply();
   } catch (cause) {
     // A failed compound write must retain the old carrier and cannot strand audio.
@@ -637,9 +739,12 @@ function commitNativeTeaching(
       recoveryErrors.push(error);
     }
     try {
-      for (const part of added) if (parts.GetAll().includes(part)) part.Delete();
-      const remaining = parts.GetAll().map((part) => part.GetXml());
-      for (const xml of before) if (!remaining.includes(xml)) parts.Add(xml);
+      if (carrierRoot) carrierRoot.SetXml(before[0]);
+      else {
+        for (const part of added) part.Delete();
+        const remaining = parts.GetAll().map((part) => part.GetXml());
+        for (const xml of before) if (!remaining.includes(xml)) parts.Add(xml);
+      }
     } catch (recovery) {
       recoveryErrors.push(recovery);
     }
@@ -880,7 +985,14 @@ function slideShapes(slide: LiveSlide): LiveShape[] {
   const visit = (shapes: LiveShape[]): LiveShape[] => shapes.flatMap((shape) => [shape, ...visit(shape.spTree ?? [])]);
   return visit(slide.cSld?.spTree ?? []);
 }
-type CopySeed = { page: Page; assessment?: unknown; semantics?: unknown; details?: unknown };
+type CopySeed = {
+  page: Page;
+  assessment?: unknown;
+  semantics?: unknown;
+  details?: unknown;
+  bindings: Record<string, string>;
+  owners?: SpeechMotionOwners;
+};
 let live:
   | {
       copies: WeakMap<LiveSlide, CopySeed>;
@@ -888,10 +1000,6 @@ let live:
       documentId: string;
       pages: WeakMap<LiveSlide, string>;
       objects: WeakMap<LiveShape, ObjectIdentity>;
-      teaching: WeakMap<LiveSlide, Page>;
-      assessments: WeakMap<LiveSlide, unknown>;
-      semantics: WeakMap<LiveSlide, unknown>;
-      checkpointDetails: WeakMap<LiveSlide, unknown>;
     }
   | undefined;
 
@@ -908,10 +1016,6 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
       documentId: source.documentId,
       pages: new WeakMap(),
       objects: new WeakMap(),
-      teaching: new WeakMap(),
-      assessments: new WeakMap(),
-      semantics: new WeakMap(),
-      checkpointDetails: new WeakMap(),
     };
     slides.forEach((slide, index) => {
       const page = source.pages[index];
@@ -924,10 +1028,58 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
       }
     });
   }
+  const state = live;
+  const logic = api.WordControl!.m_oLogicDocument!;
+  const capture = (selected: LiveSlide[]) => {
+    const teaching = readNativeTeaching();
+    const currentSlides = logic.Slides!;
+    if (!teaching || live !== state || selected.some((slide) => !currentSlides.includes(slide))) return;
+    return selected.map((slide) => {
+      const page = teaching.pages[currentSlides.indexOf(slide)];
+      const pageId = page.pageId;
+      const plannedPages = (teaching.generation as { pages?: unknown } | undefined)?.pages;
+      const planned = Array.isArray(plannedPages) ? plannedPages.find((entry) => entry?.pageId === pageId) : undefined;
+      const assessment = (teaching.assessments as Record<string, unknown> | undefined)?.[pageId] ?? planned?.quiz;
+      const activity = teaching.enrichment?.plan?.units.find(
+        (unit) => unit.pageIds.includes(pageId) && page.actions.some((action) => action.id === unit.activityId),
+      );
+      let assessmentKind = page.assessmentKind;
+      if (assessment || planned?.teaching?.pageType === 'quiz') assessmentKind = 'quiz';
+      else if (['interactive', 'pbl'].includes(planned?.teaching?.pageType)) assessmentKind = 'checkpoint';
+      else if (planned) assessmentKind = 'slide';
+      else if (activity?.kind === 'quiz' || activity?.kind === 'checkpoint') assessmentKind = activity.kind;
+      else if (teaching.enrichment?.originalPages.some((original) => original.pageId === pageId))
+        assessmentKind = 'slide';
+      const seed = structuredClone({
+        page: { ...page, assessmentKind },
+        assessment,
+        semantics: (teaching.objectSemantics as Record<string, unknown> | undefined)?.[pageId],
+        details: (teaching.checkpointDetails as Record<string, unknown> | undefined)?.[pageId],
+        bindings: Object.fromEntries(
+          page.actions
+            .filter((action) => action.type === 'native_animation')
+            .map((action) => [
+              action.id,
+              (teaching.nativeAnimationBindings as Record<string, string> | undefined)?.[action.id] ?? '',
+            ]),
+        ),
+        owners: (teaching.speechMotionOwners as Record<string, SpeechMotionOwners> | undefined)?.[pageId],
+      });
+      const objects = slideShapes(slide).map((shape) => state.objects.get(shape));
+      return (copy: LiveSlide) => {
+        if (live !== state) return;
+        copyTeachingToSlide(state, seed, objects, copy);
+        trackTeachingSlideCopy(copy, (duplicate) => capture([copy])?.[0](duplicate));
+      };
+    });
+  };
+  trackTeachingSlideClipboard(session().common, logic, capture);
   const next = { ...source, pages: [] } as NativeTeaching;
   const assessments: Record<string, unknown> = {},
     semantics: Record<string, unknown> = {},
     checkpointDetails: Record<string, unknown> = {};
+  const bindings = { ...(source.nativeAnimationBindings as Record<string, string> | undefined) };
+  const owners = { ...(source.speechMotionOwners as Record<string, SpeechMotionOwners> | undefined) };
   const identities: Array<{ pageId: string; objects: ObjectIdentity[] }> = [];
   slides.forEach((slide) => {
     let pageId = live!.pages.get(slide);
@@ -935,34 +1087,20 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
       pageId = crypto.randomUUID();
       live!.pages.set(slide, pageId);
     }
+    const saved = source.pages.find((p) => p.pageId === pageId);
+    const seed = saved ? undefined : state.copies.get(slide);
     const page: Page = structuredClone(
-      source.pages.find((p) => p.pageId === pageId) ??
-        live!.copies.get(slide)?.page ?? { pageId, locked: false, reviewState: 'review', actions: [] },
+      saved ?? seed?.page ?? { pageId, locked: false, reviewState: 'review', actions: [] },
     );
-    live!.teaching.set(slide, page);
     next.pages.push(page);
-    const carried = source.pages.some((p) => p.pageId === pageId);
-    const assessment =
-      (source.assessments as Record<string, unknown> | undefined)?.[pageId] ??
-      (!carried ? live!.copies.get(slide)?.assessment : undefined);
-    const meaning =
-      (source.objectSemantics as Record<string, unknown> | undefined)?.[pageId] ??
-      (!carried ? live!.copies.get(slide)?.semantics : undefined);
-    if (assessment) {
-      assessments[pageId] = assessment;
-      live!.assessments.set(slide, assessment);
-    } else live!.assessments.delete(slide);
-    if (meaning) {
-      semantics[pageId] = meaning;
-      live!.semantics.set(slide, meaning);
-    } else live!.semantics.delete(slide);
-    const details =
-      (source.checkpointDetails as Record<string, unknown> | undefined)?.[pageId] ??
-      (!carried ? live!.copies.get(slide)?.details : undefined);
-    if (details) {
-      checkpointDetails[pageId] = details;
-      live!.checkpointDetails.set(slide, details);
-    } else live!.checkpointDetails.delete(slide);
+    const assessment = (source.assessments as Record<string, unknown> | undefined)?.[pageId] ?? seed?.assessment;
+    const meaning = (source.objectSemantics as Record<string, unknown> | undefined)?.[pageId] ?? seed?.semantics;
+    const details = (source.checkpointDetails as Record<string, unknown> | undefined)?.[pageId] ?? seed?.details;
+    if (assessment) assessments[pageId] = assessment;
+    if (meaning) semantics[pageId] = meaning;
+    if (details) checkpointDetails[pageId] = details;
+    if (seed) Object.assign(bindings, seed.bindings);
+    if (seed?.owners) owners[pageId] = structuredClone(seed.owners);
     const objects = slideShapes(slide).map((shape) => {
       let object = live!.objects.get(shape);
       if (!object) {
@@ -973,70 +1111,124 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
     });
     identities.push({ pageId, objects });
     trackTeachingSlideCopy(slide, (duplicate) => {
-      if (!live || live.api !== api) return;
-      const copy = duplicate as LiveSlide,
-        from = live.teaching.get(slide);
-      if (!from) return;
-      const copied = structuredClone(from),
-        remap = new Map<string, string>();
-      copied.pageId = crypto.randomUUID();
-      copied.locked = false;
-      copied.reviewState = 'review';
-      slideShapes(slide).forEach((shape, index) => {
-        const previous = live!.objects.get(shape),
-          destination = slideShapes(copy)[index];
-        if (previous && destination) {
-          const logicalId = crypto.randomUUID();
-          remap.set(previous.logicalId, logicalId);
-          live!.objects.set(destination, { ...previous, logicalId, sourceShapeId: undefined });
-        }
-      });
-      const copiedId = (id: string) => {
-        if (!remap.has(id)) remap.set(id, crypto.randomUUID());
-        return remap.get(id)!;
-      };
-      const rebind = (value: unknown): unknown => {
-        if (Array.isArray(value)) return value.map(rebind);
-        if (value && typeof value === 'object')
-          return Object.fromEntries(
-            Object.entries(value).map(([key, item]) => [
-              key,
-              key === 'id' && typeof item === 'string' ? copiedId(item) : rebind(item),
-            ]),
-          );
-        return typeof value === 'string' ? (remap.get(value) ?? value) : value;
-      };
-      remap.set(from.pageId, copied.pageId);
-      for (const action of copied.actions) {
-        copiedId(action.id);
-        if (typeof action.checkpointId === 'string') copiedId(action.checkpointId);
-      }
-      copied.actions = copied.actions.map((action) => rebind(action) as Action);
-      const assessment = live.assessments.get(slide),
-        semantics = live.semantics.get(slide);
-      if (assessment) live.assessments.set(copy, rebind(assessment));
-      if (semantics) live.semantics.set(copy, rebind(semantics));
-      const details = live.checkpointDetails.get(slide);
-      if (details) live.checkpointDetails.set(copy, rebind(details));
-      live.copies.set(
-        copy,
-        structuredClone({
-          page: copied,
-          assessment: assessment && rebind(assessment),
-          semantics: semantics && rebind(semantics),
-          details: details && rebind(details),
-        }),
-      );
-      live.pages.set(copy, copied.pageId);
-      live.teaching.set(copy, copied);
+      if (live === state) capture([slide])?.[0](duplicate);
     });
   });
   if (Object.keys(assessments).length) next.assessments = assessments;
   if (Object.keys(semantics).length) next.objectSemantics = semantics;
   if (Object.keys(checkpointDetails).length) next.checkpointDetails = checkpointDetails;
+  if (Object.keys(bindings).length) next.nativeAnimationBindings = bindings;
+  if (Object.keys(owners).length) next.speechMotionOwners = owners;
   next.identity = { ...identity, pages: identities };
   // Media bytes stay shared and immutable; cloning them on every selection would block the UI.
   return next;
+}
+
+const copiedReferences = new Set([
+  'id',
+  'pageId',
+  'slideId',
+  'actionId',
+  'checkpointId',
+  'chapterId',
+  'objectId',
+  'objectIds',
+  'elementId',
+  'elementIds',
+  'questionObjectId',
+  'optionsObjectId',
+  'nativeAnimation',
+  'sourceSceneIds',
+]);
+
+function copyTeachingToSlide(
+  state: NonNullable<typeof live>,
+  seed: CopySeed,
+  objects: Array<ObjectIdentity | undefined>,
+  copy: LiveSlide,
+) {
+  const remap = new Map<string, string>();
+  const newId = (id: string) => {
+    if (!remap.has(id)) remap.set(id, crypto.randomUUID());
+    return remap.get(id)!;
+  };
+  const pageId = newId(seed.page.pageId);
+  const destinations = slideShapes(copy);
+  objects.forEach((previous, index) => {
+    if (!previous) return;
+    const logicalId = newId(previous.logicalId);
+    if (destinations.length === objects.length)
+      state.objects.set(destinations[index], { ...previous, logicalId, sourceShapeId: undefined });
+  });
+  // Collect IDs before replacing references, including cues and questions declared later in the page.
+  const collect = (value: unknown) => {
+    if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === 'object')
+      for (const [key, item] of Object.entries(value)) {
+        if ((key === 'id' || key === 'checkpointId') && typeof item === 'string') newId(item);
+        else collect(item);
+      }
+  };
+  collect(seed.page.actions);
+  collect(seed.assessment);
+  if (seed.page.manualAssessment) {
+    newId(seed.page.manualAssessment.id);
+    if (seed.page.manualAssessment.optionsObjectId) newId(seed.page.manualAssessment.optionsObjectId);
+  }
+  // Generated motion and focus IDs also identify the cues when audio or timing is regenerated.
+  for (const action of seed.page.actions) {
+    if (action.type !== 'speech' || !Array.isArray(action.visualCues)) continue;
+    const prefix = `motion-${action.id}-`;
+    for (const cue of action.visualCues) {
+      if (typeof cue?.id !== 'string') continue;
+      if (cue.id === `focus-${action.id}`) remap.set(cue.id, `focus-${newId(action.id)}`);
+      if (cue.id.startsWith(prefix) && /^\d+$/.test(cue.id.slice(prefix.length)))
+        remap.set(cue.id, `motion-${newId(action.id)}-${cue.id.slice(prefix.length)}`);
+    }
+  }
+  const rebind = (value: unknown, key = ''): unknown => {
+    if (Array.isArray(value)) return value.map((item) => rebind(item, key));
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, rebind(item, name)]));
+    return typeof value === 'string' && copiedReferences.has(key) ? (remap.get(value) ?? value) : value;
+  };
+  const bindings: Record<string, string> = {};
+  for (const [id, signature] of Object.entries(seed.bindings)) {
+    const copiedId = newId(id);
+    bindings[copiedId] = '';
+    try {
+      const [target, ...effect] = JSON.parse(signature);
+      if (destinations.length === objects.length && remap.has(target))
+        bindings[copiedId] = JSON.stringify([remap.get(target), ...effect]);
+    } catch {
+      // Validation will ask the user to rebind a missing or invalid source animation.
+    }
+  }
+  state.pages.set(copy, pageId);
+  state.copies.set(copy, {
+    page: {
+      ...seed.page,
+      pageId,
+      locked: false,
+      reviewState: 'review',
+      actions: rebind(seed.page.actions) as Action[],
+      ...(seed.page.manualAssessment
+        ? { manualAssessment: rebind(seed.page.manualAssessment) as ManualAssessment }
+        : {}),
+    },
+    assessment: rebind(seed.assessment),
+    semantics: rebind(seed.semantics),
+    details: rebind(seed.details),
+    bindings,
+    ...(seed.owners
+      ? {
+          owners: {
+            count: seed.owners.count,
+            indices: Object.fromEntries(Object.entries(seed.owners.indices).map(([id, index]) => [newId(id), index])),
+          },
+        }
+      : {}),
+  });
 }
 
 export function nativeTeachingObjects(pageNumber: number) {
@@ -1067,6 +1259,11 @@ export function nativeTeachingTarget(objectId: string, tree?: LiveShape[]): unkn
     : (api?.WordControl?.m_oLogicDocument?.Slides ?? []).flatMap(slideShapes);
   const matches = shapes.filter((shape: LiveShape) => live!.objects.get(shape)?.logicalId === objectId);
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function retainNativeTeachingObject(previous: LiveShape, next: LiveShape) {
+  const identity = live?.objects.get(previous);
+  if (identity) live!.objects.set(next, identity);
 }
 
 /** Export current slide order and package shape IDs together with the teaching carrier. */
