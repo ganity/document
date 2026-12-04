@@ -2,11 +2,13 @@ import { createDeckwiseImageTools, editorImageStyles } from './deckwise-editor-i
 import { assertNativeTeachingAnimations } from './deckwise-native-teaching';
 import {
   hasNativeTeaching,
+  nativeTeachingAudio,
   nativeTeachingObjects,
   readNativeTeaching,
   replaceNativeTeachingPage,
 } from './deckwise-native-teaching';
 import { routeNativeTeaching, nativeTeachingHistory } from './deckwise-native-teaching-router';
+import type { ManualAssessment } from './deckwise-manual-assessment';
 import { teachingObjectChoices, appendTeachingObjectChoice } from './deckwise-teaching-object-choice';
 import { createTeachingAnimationForm } from './deckwise-teaching-animation-form';
 import {
@@ -15,7 +17,7 @@ import {
   type AnimationCue,
 } from './deckwise-teaching-animation-bindings';
 import { prepareSpeechNativeSchedule } from './deckwise-teaching-native-schedule';
-import { t } from '@ranuts/shared/i18n';
+import { getLanguage, t } from '@ranuts/shared/i18n';
 import {
   speechPauseMode,
   speechPauseLabel,
@@ -44,6 +46,7 @@ import {
 } from './deckwise-teaching-preview';
 
 type Action = { id: string; type: string; [key: string]: any };
+type NarrationDraft = { pageId: string; afterId: string | null; text: string; edited: boolean };
 type View = {
   teaching?: { pageType: string; phase: string; objective: string; durationSeconds: number };
   saveWarnings?: string[];
@@ -64,7 +67,13 @@ type View = {
     taskType?: string;
     teachingRevision: string;
     source?: { sha256: string };
-    pages: Array<{ pageId: string; locked: boolean; reviewState?: string; actions: Action[] }>;
+    pages: Array<{
+      pageId: string;
+      locked: boolean;
+      reviewState?: string;
+      manualAssessment?: ManualAssessment;
+      actions: Action[];
+    }>;
   };
 };
 type Context = ReturnType<typeof deckwiseEditorBridge.getContext>;
@@ -76,6 +85,11 @@ type LessonRun = {
   page: number;
   total: number;
   navigating: boolean;
+  continuous: boolean;
+  retained?: ReturnType<typeof createTeachingSlideshow>;
+  restorePage?: () => void;
+  frame?: HTMLCanvasElement;
+  media?: { page: number; revision: string; assets: Map<string, Promise<Blob | undefined>> };
   targetPage?: number;
   finishPage?: (error?: Error) => void;
 };
@@ -94,6 +108,7 @@ export function mountDeckwiseTeachingSidebar(
     busy = false,
     running = false;
   let nativeSlideshow = false;
+  let writingManualPage = false;
   let projectingMotions = false;
   const projectedSources = new Set<string>();
   let context: Context | null = null,
@@ -101,6 +116,7 @@ export function mountDeckwiseTeachingSidebar(
   let actions: Action[] = [],
     baseline = '',
     draftRevision: string | null = null;
+  let narrationDraft: NarrationDraft | undefined;
   let draftQueue = Promise.resolve(),
     draftError = '',
     draftInstruction = '',
@@ -113,6 +129,7 @@ export function mountDeckwiseTeachingSidebar(
   let draggedActionId: string | null = null;
   let statusText = '',
     statusError = false;
+  let mediaWarnings: string[] = [];
   let models: Model[] = [],
     tasks: any[] = [];
   let panel: HTMLElement | null = null,
@@ -139,23 +156,77 @@ export function mountDeckwiseTeachingSidebar(
   let lesson: LessonRun | null = null;
   let teachingSlideshow: ReturnType<typeof createTeachingSlideshow> | null = null;
   let startingSlideshow = false;
+  let deferredCatalogs = false;
+  const holdLessonFrame = (run: LessonRun, show: NonNullable<typeof teachingSlideshow>) => {
+    const source = show.canvas.querySelector('canvas');
+    if (!source?.width || !source.height) return;
+    const frame = nativeDocument!.createElement('canvas');
+    frame.width = source.width;
+    frame.height = source.height;
+    const drawing = frame.getContext('2d');
+    if (!drawing) return;
+    drawing.drawImage(source, 0, 0);
+    frame.ariaHidden = 'true';
+    frame.dataset.teachingLessonFrame = '';
+    frame.style.cssText =
+      'position:absolute;inset:0;width:100%;height:100%;object-fit:contain;object-position:top;pointer-events:none;';
+    run.frame?.remove();
+    run.frame = frame;
+    run.cover.prepend(frame);
+    run.cover.style.zIndex = '10001';
+    run.cover.style.alignItems = 'end';
+    run.cover.style.justifyContent = 'start';
+    run.cover.querySelector('button')?.focus();
+  };
+  const preloadNextLessonPage = (run: LessonRun) => {
+    if (!view || !hasNativeTeaching() || run.page >= run.total) return;
+    const native = readNativeTeaching();
+    if (!native || native.revision !== view.project.teachingRevision) return;
+    const next = native.pages[run.page];
+    const assets = new Map<string, Promise<Blob | undefined>>();
+    run.media = { page: run.page + 1, revision: native.revision, assets };
+    let remaining = 16 * 1024 * 1024;
+    for (const action of next?.actions ?? []) {
+      const id = action.audioAssetId ?? action.videoAssetId;
+      if (typeof id !== 'string' || assets.has(id)) continue;
+      const item = native.media.find((asset) => asset.id === id);
+      if (!item || item.byteLength > remaining) continue;
+      remaining -= item.byteLength;
+      assets.set(
+        id,
+        nativeTeachingAudio(id).catch(() => undefined),
+      );
+    }
+  };
   const stopAudio = (preserveLesson?: LessonRun) => {
+    const retained = lesson !== preserveLesson ? lesson?.retained : undefined;
     if (lesson && lesson !== preserveLesson) {
       const cancelled = lesson;
       lesson = null;
+      cancelled.restorePage?.();
       cancelled.cover.remove();
-      cancelled.finishPage?.(new Error('整课教学放映已停止'));
+      cancelled.finishPage?.(
+        new Error(getLanguage() === 'en' ? 'Full lesson playback stopped.' : '整课教学放映已停止'),
+      );
+    }
+    const show = teachingSlideshow;
+    if (preserveLesson && show) {
+      if (preserveLesson.continuous) preserveLesson.cover.querySelector('button')?.focus();
+      else holdLessonFrame(preserveLesson, show);
     }
     timelineRun++;
     timeline?.dispose();
     timeline = null;
     currentSpeechDuration = null;
-    const show = teachingSlideshow;
     teachingSlideshow = null;
     const wasStarting = startingSlideshow;
     startingSlideshow = true;
     try {
-      show?.dispose();
+      if (show && preserveLesson?.continuous) {
+        show.dispose(true);
+        preserveLesson.retained = show;
+      } else show?.dispose();
+      retained?.close();
     } finally {
       startingSlideshow = wasStarting;
     }
@@ -184,6 +255,12 @@ export function mountDeckwiseTeachingSidebar(
   const localDrafts = new Map<string, { actions: Action[]; baseline: string }>();
   let stopNativeClicks: (() => void) | undefined;
   const page = () => view?.project.pages.find((entry) => entry.pageId === view?.pageId);
+  const samePageOrder = (pages: View['project']['pages']) => {
+    const shown = view?.project.pages;
+    return shown?.length === pages.length && pages.every((entry, index) => entry.pageId === shown[index].pageId);
+  };
+  const needsQuestion = (entry: NonNullable<ReturnType<typeof page>>) =>
+    !!entry.manualAssessment && !entry.actions.some((action) => action.id === entry.manualAssessment?.id);
   const changed = () => JSON.stringify(actions) !== baseline;
   const editable = () => !!view && !page()?.locked && !busy && !draftError && !lesson;
   const request = async (operation: string, args: any = {}, target = context): Promise<any> => {
@@ -232,6 +309,51 @@ export function mountDeckwiseTeachingSidebar(
     node.addEventListener('click', action);
     return node;
   };
+  function renderMediaWarnings() {
+    const status = panel?.querySelector('.teaching-statusbar [data-status]');
+    status?.parentElement?.querySelector('.teaching-media-warning')?.remove();
+    if (!status || !mediaWarnings.length) return;
+
+    const warning = element('div');
+    warning.className = 'teaching-media-warning';
+    const details = element('div', mediaWarnings.join('\n\n'));
+    details.id = 'deckwise-teaching-media-warning';
+    details.className = 'teaching-media-warning-popup';
+    details.tabIndex = 0;
+    let pinned = false;
+    const toggle = button(getLanguage() === 'en' ? 'Teaching media warning' : '教学媒体读取警告', () => {
+      pinned = !pinned;
+      show(pinned);
+    });
+    decorateTeachingButton(toggle, 'warning', true);
+    toggle.removeAttribute('title');
+    toggle.setAttribute('aria-controls', details.id);
+    const show = (visible: boolean) => {
+      details.hidden = !visible;
+      toggle.setAttribute('aria-expanded', String(visible));
+    };
+    show(false);
+    toggle.addEventListener('pointerenter', (event) => {
+      if (event.pointerType !== 'touch') show(true);
+    });
+    warning.addEventListener('pointerleave', () => {
+      if (!pinned) show(false);
+    });
+    warning.addEventListener('focusout', (event) => {
+      if (warning.contains(event.relatedTarget as Node | null)) return;
+      pinned = false;
+      show(false);
+    });
+    warning.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || details.hidden) return;
+      event.preventDefault();
+      pinned = false;
+      toggle.focus();
+      show(false);
+    });
+    warning.append(toggle, details);
+    status.after(warning);
+  }
   const run = async (operation: () => Promise<void>, lockPanel = true) => {
     if (busy || running) return;
     const token = epoch;
@@ -261,12 +383,23 @@ export function mountDeckwiseTeachingSidebar(
       switch (node.dataset.previewCommand) {
         case 'lesson':
         case 'show':
-        case 'play':
-          node.disabled =
-            !view || busy || running || !!draftError || !!timeline || !actions.length || nativeSlideshow || !!lesson;
+        case 'play': {
+          const available =
+            node.dataset.previewCommand === 'lesson'
+              ? view?.project.pages.some((entry) => entry.actions.length || entry.manualAssessment)
+              : actions.length || page()?.manualAssessment;
+          node.disabled = !available || busy || running || !!draftError || !!timeline || nativeSlideshow || !!lesson;
           break;
+        }
         case 'toggle': {
-          const label = previewMode === 'paused' ? '继续播放' : '暂停播放';
+          const label =
+            previewMode === 'paused'
+              ? getLanguage() === 'en'
+                ? 'Resume playback'
+                : '继续播放'
+              : getLanguage() === 'en'
+                ? 'Pause playback'
+                : '暂停播放';
           if (node.textContent !== label) {
             node.textContent = label;
             decorateTeachingButton(node, previewMode === 'paused' ? 'play' : 'pause', true);
@@ -304,26 +437,33 @@ export function mountDeckwiseTeachingSidebar(
       ?.querySelectorAll<HTMLButtonElement>('[data-save]')
       .forEach((node) => (node.disabled = !editable() || !changed()));
   }
-  const replaceNativeTeachingPageForSidebar = (current: NonNullable<ReturnType<typeof readNativeTeaching>>) =>
-    replaceNativeTeachingPage({
-      documentId: current.documentId,
-      expectedRevision: view!.project.teachingRevision,
-      pageId: view!.pageId,
-      actions,
-    });
-  const persistDraft = () => {
-    if (!view || !context) return;
+  const persistDraft = (nextActions = actions) => {
+    if (!view || !context) return false;
     if (hasNativeTeaching()) {
-      const next = readNativeTeaching()!;
-      const updated = replaceNativeTeachingPageForSidebar(next);
+      const current = readNativeTeaching()!;
+      const target = deckwiseEditorBridge.getContext(binding);
+      if (
+        current.pages[(target.page ?? 1) - 1]?.pageId !== view.pageId ||
+        current.revision !== view.project.teachingRevision
+      ) {
+        refresh();
+        return false;
+      }
+      const updated = replaceNativeTeachingPage({
+        documentId: current.documentId,
+        expectedRevision: current.revision,
+        pageId: view.pageId,
+        actions: nextActions,
+      });
       view.project.pages = updated.pages;
       view.project.teachingRevision = updated.revision;
       actions = structuredClone(updated.pages.find((p) => p.pageId === view!.pageId)!.actions);
       baseline = JSON.stringify(actions);
-      notice('教学修改已进入原生保存流程');
+      notice(getLanguage() === 'en' ? 'Teaching changes are being saved to the PPT.' : '教学修改已进入原生保存流程');
       renderControls();
-      return;
+      return true;
     }
+    actions = nextActions;
     localDrafts.set(view.pageId, { actions: structuredClone(actions), baseline: JSON.stringify(view.project) });
     const args = { viewId: view.viewId },
       target = context,
@@ -339,11 +479,17 @@ export function mountDeckwiseTeachingSidebar(
       })
       .catch((error) => {
         draftError = String(error);
-        notice(`草稿未保存：${draftError}。请保留当前编辑器。`, true);
+        notice(
+          getLanguage() === 'en'
+            ? `Draft not saved: ${draftError}. Keep this editor open.`
+            : `草稿未保存：${draftError}。请保留当前编辑器。`,
+          true,
+        );
       });
-    notice('教学已修改，正在自动保存…');
+    notice(getLanguage() === 'en' ? 'Teaching changed. Autosaving…' : '教学已修改，正在自动保存…');
     scheduleSave();
     renderControls();
+    return true;
   };
   const remember = (entries: string[], content: string) => {
     entries.push(content);
@@ -352,18 +498,23 @@ export function mountDeckwiseTeachingSidebar(
       entries.shift();
   };
   const edit = (next: Action[], redraw = true) => {
-    if (!editable() || JSON.stringify(next) === JSON.stringify(actions)) return;
+    if (!editable() || JSON.stringify(next) === JSON.stringify(actions)) return false;
     const native = next.filter((action) => action.type === 'native_animation');
     if (native.some((action, index) => action.stepIndex !== index)) {
-      notice('请保持 PPT 动画的原始顺序；可将讲解、音乐、停顿移到动画之间。删除绑定请使用「移除动画绑定」。', true);
-      return;
+      notice(
+        getLanguage() === 'en'
+          ? 'Keep PPT animations in their original order. You can place narration, music, or pauses between them. To unlink an animation, use Remove animation links.'
+          : '请保持 PPT 动画的原始顺序；可将讲解、音乐、停顿移到动画之间。删除绑定请使用「移除动画绑定」。',
+        true,
+      );
+      return false;
     }
     stopAudio();
     if (!hasNativeTeaching()) remember(undoActions, JSON.stringify(actions));
     redoActions.length = 0;
-    actions = next;
-    persistDraft();
+    if (!persistDraft(next)) return false;
     if (redraw) render();
+    return true;
   };
   const changeHistory = (undo: boolean) => {
     if (hasNativeTeaching()) {
@@ -382,11 +533,20 @@ export function mountDeckwiseTeachingSidebar(
     actions = JSON.parse(from.pop()!);
     persistDraft();
     render();
-    notice(undo ? '已撤销未保存的教学修改' : '已重做未保存的教学修改');
+    notice(
+      undo
+        ? getLanguage() === 'en'
+          ? 'Undid unsaved teaching changes.'
+          : '已撤销未保存的教学修改'
+        : getLanguage() === 'en'
+          ? 'Redid unsaved teaching changes.'
+          : '已重做未保存的教学修改',
+    );
   };
   const applyView = async (next: View, preserveLesson?: LessonRun, preserveHistory = false) => {
     if (!preserveHistory) undoActions.length = redoActions.length = 0;
     if (view?.pageId !== next.pageId) selectedActionId = null;
+    if (narrationDraft?.pageId !== next.pageId) narrationDraft = undefined;
     view = next;
     actions = structuredClone(page()!.actions);
     baseline = JSON.stringify(actions);
@@ -397,7 +557,10 @@ export function mountDeckwiseTeachingSidebar(
     draftError = '';
     if (recovered.draft) {
       if (JSON.stringify(recovered.draft.baseline) !== JSON.stringify(next.project)) {
-        draftError = '未保存修改与当前版本冲突。可删除草稿，继续使用已保存内容。';
+        draftError =
+          getLanguage() === 'en'
+            ? 'Unsaved changes conflict with the current version. Discard the draft to continue with the saved version.'
+            : '未保存修改与当前版本冲突。可删除草稿，继续使用已保存内容。';
       } else {
         actions = recovered.draft.actions;
         draftError = '';
@@ -407,7 +570,11 @@ export function mountDeckwiseTeachingSidebar(
     const local = localDrafts.get(next.pageId);
     if (local) {
       if (local.baseline === JSON.stringify(next.project)) actions = local.actions;
-      else draftError = '未保存修改与当前版本冲突。可删除草稿，继续使用已保存内容。';
+      else
+        draftError =
+          getLanguage() === 'en'
+            ? 'Unsaved changes conflict with the current version. Discard the draft to continue with the saved version.'
+            : '未保存修改与当前版本冲突。可删除草稿，继续使用已保存内容。';
     }
     render(preserveLesson);
   };
@@ -438,24 +605,41 @@ export function mountDeckwiseTeachingSidebar(
     }
   };
   const load = async (next: Context, preserveLesson?: LessonRun, retryMediaRead = true) => {
-    const samePage = !!view && view.pageNumber === next.page;
-    const selectionRefresh = samePage && context?.editGeneration !== next.editGeneration;
     clearTimeout(saveTimer);
     const token = ++epoch;
-    if (!samePage) {
-      undoActions.length = redoActions.length = 0;
-      tasks = [];
-      models = [];
-      mediaLibrary = [];
-      mediaAdoption = null;
-      notice('正在读取本页讲解…');
-    }
-    stopAudio(preserveLesson);
-    context = next;
-    busy = true;
-    if (!view) notice('正在同步 PPT 并读取本页教学…');
-    await draftQueue;
     try {
+      const native = readNativeTeaching();
+      const samePage =
+        !!view && (native ? native.pages[(next.page ?? 1) - 1]?.pageId === view.pageId : view.pageNumber === next.page);
+      const selectionRefresh = samePage && context?.editGeneration !== next.editGeneration;
+      stopAudio(preserveLesson);
+      context = next;
+      busy = true;
+      if (!samePage) {
+        undoActions.length = redoActions.length = 0;
+        tasks = [];
+        models = [];
+        mediaLibrary = [];
+        mediaAdoption = null;
+        mediaWarnings = [];
+        renderMediaWarnings();
+        notice(getLanguage() === 'en' ? 'Loading this slide’s narration…' : '正在读取本页讲解…');
+        if (native && view) {
+          view = null;
+          actions = [];
+          baseline = '[]';
+          narrationDraft = undefined;
+          draftError = '';
+          render(preserveLesson);
+        }
+      }
+      if (!view)
+        notice(
+          getLanguage() === 'en'
+            ? 'Syncing the PPT and loading teaching for this slide…'
+            : '正在同步 PPT 并读取本页教学…',
+        );
+      await draftQueue;
       const opening = readQueue.then(() => {
         if (disposed || token !== epoch) throw new Error('Teaching page superseded');
         return openTeaching(next, () => token === epoch);
@@ -488,7 +672,13 @@ export function mountDeckwiseTeachingSidebar(
         renderControls();
         return;
       }
-      if (hasNativeTeaching() && samePage && view?.project.teachingRevision === data.project.teachingRevision) {
+      if (
+        native &&
+        view?.pageId === data.pageId &&
+        view?.project.teachingRevision === data.project.teachingRevision &&
+        samePageOrder(data.project.pages) &&
+        (!deferredCatalogs || preserveLesson)
+      ) {
         view = data;
         busy = false;
         renderControls();
@@ -496,10 +686,20 @@ export function mountDeckwiseTeachingSidebar(
       }
       await applyView(data, preserveLesson);
       busy = false;
-      statusText = [changed() ? '已恢复本页未保存草稿' : '', ...(data.saveWarnings ?? [])].filter(Boolean).join('；');
+      statusText = [
+        changed() ? (getLanguage() === 'en' ? 'Restored this slide’s unsaved draft.' : '已恢复本页未保存草稿') : '',
+        ...(data.saveWarnings ?? []),
+      ]
+        .filter(Boolean)
+        .join('；');
       statusError = false;
+      mediaWarnings = [];
       render(preserveLesson);
       if (changed() && !draftError) scheduleSave();
+      if (preserveLesson && lesson === preserveLesson) {
+        deferredCatalogs = true;
+        return;
+      }
       if (
         !preserveLesson &&
         !changed() &&
@@ -527,16 +727,26 @@ export function mountDeckwiseTeachingSidebar(
                 throw new Error('Teaching page changed during native animation save');
               context = target;
               await applyView(saved);
-              notice('教学动画已写入 PPT，可在「动画」菜单编辑。');
+              notice(
+                getLanguage() === 'en'
+                  ? 'Teaching animations were saved to the PPT. Edit them on the Animations tab.'
+                  : '教学动画已写入 PPT，可在「动画」菜单编辑。',
+              );
             }
           } catch (error) {
-            notice(`PPT 动画同步未完成：${String(error)}`, true);
+            notice(
+              getLanguage() === 'en'
+                ? `Could not sync PPT animations: ${String(error)}`
+                : `PPT 动画同步未完成：${String(error)}`,
+              true,
+            );
           } finally {
             projectingMotions = false;
             if (!disposed) lifecycle?.update();
           }
         }
       }
+      deferredCatalogs = false;
       const owner = view!.viewId;
       const results = await Promise.allSettled([
         request('tts:models', scope()),
@@ -545,21 +755,19 @@ export function mountDeckwiseTeachingSidebar(
       ]);
       if (disposed || token !== epoch || view?.viewId !== owner) return;
       const catalogs = ['teachingVoiceModels', 'teachingVoiceTasks', 'teachingMediaLibrary'] as const;
-      const failures = results.flatMap((result, index) => {
-        if (result.status !== 'rejected') return [];
+      const failedCatalogs = new Map<string, string[]>();
+      results.forEach((result, index) => {
+        if (result.status !== 'rejected') return;
         const operation = ['tts:models', 'tts:list', 'media:list'][index];
         const reason = String(result.reason instanceof Error ? result.reason.message : result.reason).slice(0, 500);
         console.warn('[teaching-media-read]', operation, reason);
-        return [
-          t('teachingMediaReadFailed', {
-            catalog: t(catalogs[index]),
-            reason,
-          }),
-        ];
+        const names = failedCatalogs.get(reason) ?? [];
+        names.push(t(catalogs[index]));
+        failedCatalogs.set(reason, names);
       });
       // Retry reads once from a fresh binding; never replay paid submissions or discard edits.
       if (
-        failures.length &&
+        failedCatalogs.size &&
         retryMediaRead &&
         !changed() &&
         !lesson &&
@@ -587,11 +795,15 @@ export function mountDeckwiseTeachingSidebar(
         !panel?.contains(nativeDocument?.activeElement ?? null)
       )
         render();
-      if (failures.length) notice(failures.join('；'), true);
+      mediaWarnings = Array.from(failedCatalogs, ([reason, names]) =>
+        t('teachingMediaReadFailed', { catalog: names.join(getLanguage() === 'en' ? ', ' : '、'), reason }),
+      );
+      renderMediaWarnings();
     } catch (error) {
       if (token === epoch) {
         busy = false;
         view = null;
+        mediaWarnings = [];
         render(preserveLesson);
         notice(String(error), true);
       }
@@ -599,10 +811,16 @@ export function mountDeckwiseTeachingSidebar(
   };
   const saveCurrent = async () => {
     clearTimeout(saveTimer);
-    if (!view || !context) throw new Error('教学页面尚未就绪');
+    if (!view || !context)
+      throw new Error(getLanguage() === 'en' ? 'Teaching for this slide is still loading.' : '教学页面尚未就绪');
     if (draftError) throw new Error(draftError);
     if (!changed()) return;
-    if (page()?.locked) throw new Error('本页已锁定，无法保存教学修改');
+    if (page()?.locked)
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'This slide is locked. Teaching changes cannot be saved.'
+          : '本页已锁定，无法保存教学修改',
+      );
     const target = context,
       currentView = view,
       content = structuredClone(actions),
@@ -618,12 +836,22 @@ export function mountDeckwiseTeachingSidebar(
     const savingPanel = panel;
     if (savingPanel) savingPanel.inert = true;
     try {
-      notice('正在保存本页教学…');
+      notice(getLanguage() === 'en' ? 'Saving teaching for this slide…' : '正在保存本页教学…');
       await draftQueue;
       if (draftError) throw new Error(draftError);
-      if (token !== epoch) throw new Error('教学页面已切换，请在当前页重试');
+      if (token !== epoch)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'The slide changed. Try again on the current slide.'
+            : '教学页面已切换，请在当前页重试',
+        );
       const next = await request('write', { ...scope(), actions: content }, target);
-      if (token !== epoch) throw new Error('教学页面已切换，请在当前页重试');
+      if (token !== epoch)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'The slide changed. Try again on the current slide.'
+            : '教学页面已切换，请在当前页重试',
+        );
       // A pending field blur may arrive while the previous snapshot is being saved.
       const retainNewerEdits = () => {
         if (JSON.stringify(actions) === JSON.stringify(content)) return false;
@@ -633,7 +861,12 @@ export function mountDeckwiseTeachingSidebar(
         return true;
       };
       await draftQueue;
-      if (token !== epoch) throw new Error('教学页面已切换，请在当前页重试');
+      if (token !== epoch)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'The slide changed. Try again on the current slide.'
+            : '教学页面已切换，请在当前页重试',
+        );
       if (retainNewerEdits()) return;
       const clearing = draftQueue.then(async () => {
         const result = await request(
@@ -650,7 +883,12 @@ export function mountDeckwiseTeachingSidebar(
       );
       await clearing;
       await draftQueue;
-      if (token !== epoch) throw new Error('教学页面已切换，请在当前页重试');
+      if (token !== epoch)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'The slide changed. Try again on the current slide.'
+            : '教学页面已切换，请在当前页重试',
+        );
       if (retainNewerEdits()) return;
       localDrafts.delete(currentView.pageId);
       await applyView(next, undefined, true);
@@ -669,7 +907,7 @@ export function mountDeckwiseTeachingSidebar(
           input?.focus({ preventScroll: true });
           input?.setSelectionRange(...selection);
         };
-      notice('本页教学已保存');
+      notice(getLanguage() === 'en' ? 'Teaching saved for this slide.' : '本页教学已保存');
     } finally {
       if (savingPanel) savingPanel.inert = false;
     }
@@ -696,7 +934,7 @@ export function mountDeckwiseTeachingSidebar(
     undoActions.length = redoActions.length = 0;
     actions = structuredClone(page()!.actions);
     baseline = JSON.stringify(actions);
-    notice('已删除草稿，当前显示已保存内容');
+    notice(getLanguage() === 'en' ? 'Draft discarded. Showing saved teaching.' : '已删除草稿，当前显示已保存内容');
     render();
   };
   function scheduleSave() {
@@ -752,7 +990,13 @@ export function mountDeckwiseTeachingSidebar(
         )
           render();
       } catch (error) {
-        if (token === epoch) notice(`语音状态检查失败：${String(error)}`, true);
+        if (token === epoch)
+          notice(
+            getLanguage() === 'en'
+              ? `Could not check voice status: ${String(error)}`
+              : `语音状态检查失败：${String(error)}`,
+            true,
+          );
       } finally {
         if (!disposed) pollTasks();
       }
@@ -760,6 +1004,7 @@ export function mountDeckwiseTeachingSidebar(
   };
   const refresh = () => {
     try {
+      if (mediaWarnings.length) deferredCatalogs = true;
       void load(deckwiseEditorBridge.getContext(binding));
     } catch (error) {
       notice(String(error), true);
@@ -767,9 +1012,19 @@ export function mountDeckwiseTeachingSidebar(
   };
 
   const previewAttention = async (isCurrent = () => true, slideshow?: HTMLElement) => {
-    if (nativeSlideshow && !slideshow) throw new Error('请先退出原生幻灯片放映，再预览教学提示');
+    if (nativeSlideshow && !slideshow)
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'Exit the native slideshow before previewing teaching cues.'
+          : '请先退出原生幻灯片放映，再预览教学提示',
+      );
     const runId = timelineRun;
-    if (!view?.project.source?.sha256 || !nativeDocument) throw new Error('请重新读取本页教学以获取当前来源');
+    if (!view?.project.source?.sha256 || !nativeDocument)
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'Reload this slide’s teaching to get the current source.'
+          : '请重新读取本页教学以获取当前来源',
+      );
     const token = epoch;
     const next = await createTeachingAttentionPreview({
       doc: nativeDocument,
@@ -784,7 +1039,7 @@ export function mountDeckwiseTeachingSidebar(
     });
     if (disposed || token !== epoch || runId !== timelineRun || (nativeSlideshow && !slideshow) || !isCurrent()) {
       next.dispose();
-      throw new Error('教学预览页面已变化');
+      throw new Error(getLanguage() === 'en' ? 'The teaching preview slide changed.' : '教学预览页面已变化');
     }
     attention = next;
     return next;
@@ -792,11 +1047,22 @@ export function mountDeckwiseTeachingSidebar(
 
   const playTimeline = (inSlideshow = false, preserveLesson?: LessonRun) =>
     run(async () => {
-      if (nativeSlideshow) throw new Error('请先退出原生幻灯片放映，再预览教学时间轴');
+      if (nativeSlideshow && !preserveLesson?.retained)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'Exit the native slideshow before previewing the teaching timeline.'
+            : '请先退出原生幻灯片放映，再预览教学时间轴',
+        );
       const requestId = previewRequest;
       if (changed()) await saveCurrent();
-      if (requestId !== previewRequest || nativeSlideshow || disposed) return;
-      if (!view || draftError) throw new Error('教学页面尚未就绪');
+      if (requestId !== previewRequest || (nativeSlideshow && !preserveLesson?.retained) || disposed) return;
+      if (!view || draftError)
+        throw new Error(getLanguage() === 'en' ? 'Teaching for this slide is still loading.' : '教学页面尚未就绪');
+      const current = page();
+      if (current && needsQuestion(current))
+        throw new Error(
+          getLanguage() === 'en' ? 'Save the question to preview this slide.' : '请先保存题目，再预览本页',
+        );
       const content = structuredClone(actions),
         token = epoch;
       const speechIds = content.filter((action) => action.type === 'speech').map((action) => action.id);
@@ -811,7 +1077,11 @@ export function mountDeckwiseTeachingSidebar(
             ),
         )
       )
-        throw new Error('本页包含尚未接入的互动或未生成的视频，请先完成准备或使用高级教学工具中的教学播放器');
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'This slide contains an unsupported interaction or a video that has not been generated. Finish preparing it or use the lesson player in Advanced Teaching Tools.'
+            : '本页包含尚未接入的互动或未生成的视频，请先完成准备或使用高级教学工具中的教学播放器',
+        );
       for (const entry of content)
         for (const cue of entry.visualCues ?? []) {
           if (
@@ -833,20 +1103,42 @@ export function mountDeckwiseTeachingSidebar(
       )
         inSlideshow = true;
       if (nativeNodes.length && !inSlideshow)
-        throw new Error('本页已绑定 PPT 动画，请使用「幻灯片放映」预览完整时间轴');
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'This slide has linked PPT animations. Use Slide Show to preview the full timeline.'
+            : '本页已绑定 PPT 动画，请使用「幻灯片放映」预览完整时间轴',
+        );
       if (
         nativeNodes.some(
           (node, index) =>
             node.version !== 1 || node.stepIndex !== index || node.sourceSha256 !== view!.project.source?.sha256,
         )
       )
-        throw new Error('PPT 动画绑定已过期，请重新绑定已保存的当前页');
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'PPT animation links are out of date. Link the current saved slide again.'
+            : 'PPT 动画绑定已过期，请重新绑定已保存的当前页',
+        );
       if (nativeNodes.length) {
         assertNativeTeachingAnimations(view!.pageNumber);
         if (deckwisePageLineage.context()?.sourceSha256 !== view!.project.source?.sha256)
-          throw new Error('请保存并重新打开当前 PPT 后放映');
-        const { effects, slide } = inspectTeachingAnimations(view!.pageNumber);
-        if (effects.length !== nativeNodes.length) throw new Error('PPT 动画步骤数量已变化，请重新绑定');
+          throw new Error(
+            getLanguage() === 'en'
+              ? 'Save and reopen this PPT before starting the slideshow.'
+              : '请保存并重新打开当前 PPT 后放映',
+          );
+        const { effects, slide } = inspectTeachingAnimations(
+          view!.pageNumber,
+          false,
+          'bound',
+          preserveLesson?.retained?.canvas,
+        );
+        if (effects.length !== nativeNodes.length)
+          throw new Error(
+            getLanguage() === 'en'
+              ? 'PPT animation steps changed. Link them again.'
+              : 'PPT 动画步骤数量已变化，请重新绑定',
+          );
         const nativeTargets = new Set(effects.map((effect) => effect.getObjectId()));
         const revealed = new Set<string>();
         for (const action of content) {
@@ -858,7 +1150,12 @@ export function mountDeckwiseTeachingSidebar(
               effect.type === 'highlight' ? effect.elementIds : [effect.elementId, ...(effect.elementIds ?? [])];
             for (const id of ids) {
               const target = attentionTarget(slide.cSld.spTree, view!.teachingObjects ?? [], id);
-              if (!target.Id) throw new Error('教学提示目标缺少原生对象标识');
+              if (!target.Id)
+                throw new Error(
+                  getLanguage() === 'en'
+                    ? 'The teaching cue target is missing its native object ID.'
+                    : '教学提示目标缺少原生对象标识',
+                );
               for (
                 let shape: typeof target | undefined = target;
                 shape;
@@ -869,7 +1166,11 @@ export function mountDeckwiseTeachingSidebar(
                   nativeTargets.has(shape.Id) &&
                   (effect.type === 'element_animation' || !revealed.has(shape.Id))
                 )
-                  throw new Error('请将高亮或聚光讲解放到对象的 PPT 入场动画之后；同一对象不能重复添加教学动画');
+                  throw new Error(
+                    getLanguage() === 'en'
+                      ? 'Place highlights and spotlights after the object’s PPT entrance animation. Add only one teaching animation per object.'
+                      : '请将高亮或聚光讲解放到对象的 PPT 入场动画之后；同一对象不能重复添加教学动画',
+                  );
               }
             }
           }
@@ -878,7 +1179,7 @@ export function mountDeckwiseTeachingSidebar(
       stopAudio(preserveLesson);
       const runId = timelineRun;
       const isCurrent = () => token === epoch && runId === timelineRun && !disposed;
-      notice('正在读取本页已有讲解与媒体…');
+      notice(getLanguage() === 'en' ? 'Loading this slide’s narration and media…' : '正在读取本页已有讲解与媒体…');
       let schedule: ReturnType<typeof prepareSpeechNativeSchedule>;
       try {
         const shared = await loadTeachingPreviewRuntime();
@@ -891,7 +1192,13 @@ export function mountDeckwiseTeachingSidebar(
                 cue.effect?.type !== 'element_animation' || (!cue.trigger && !cue.nativeAnimation && cue.atMs === 0),
             ),
           )
-            ? nativeSpeechMotionSteps(view!.pageNumber, content, view!.teachingObjects ?? [], shared)
+            ? nativeSpeechMotionSteps(
+                view!.pageNumber,
+                content,
+                view!.teachingObjects ?? [],
+                shared,
+                preserveLesson?.retained?.canvas,
+              )
             : undefined;
         const needsNativeSchedule =
           inSlideshow ||
@@ -921,14 +1228,32 @@ export function mountDeckwiseTeachingSidebar(
             continue;
           }
           if (action.type === 'speech' && !action.audioAssetId)
-            throw new Error('本页部分讲解尚未生成语音，请先完成语音生成');
-          const audio = await request(action.type === 'speech' ? 'tts:preview' : 'media:preview', {
-            ...scope(),
-            actionId: action.id,
-          });
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'Generate the missing narration audio for this slide first.'
+                : '本页部分讲解尚未生成语音，请先完成语音生成',
+            );
+          const media = preserveLesson?.media;
+          const cached =
+            media?.page === view!.pageNumber && media.revision === view!.project.teachingRevision
+              ? await media.assets.get(action.audioAssetId ?? action.videoAssetId)
+              : undefined;
+          if (!isCurrent()) return;
+          const audio = cached
+            ? { bytes: await cached.arrayBuffer(), mimeType: cached.type }
+            : await request(
+                action.type === 'speech' ? 'tts:preview' : 'media:preview',
+                { ...scope(), actionId: action.id },
+                preserveLesson?.continuous && context ? { ...context, page: view!.pageNumber } : context,
+              );
           if (!isCurrent()) return;
           bytesTotal += audio.bytes.byteLength;
-          if (bytesTotal > 256 * 1024 * 1024) throw new Error('本页媒体超过本地预览大小限制');
+          if (bytesTotal > 256 * 1024 * 1024)
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'This slide’s media exceeds the local preview limit.'
+                : '本页媒体超过本地预览大小限制',
+            );
           const url = URL.createObjectURL(new Blob([audio.bytes], { type: audio.mimeType }));
           timelineUrls.push(url);
           nodes.push(
@@ -947,25 +1272,41 @@ export function mountDeckwiseTeachingSidebar(
         if (inSlideshow) {
           startingSlideshow = true;
           try {
+            const retained = preserveLesson?.retained;
             teachingSlideshow = createTeachingSlideshow({
               doc: nativeDocument!,
               page: view!.pageNumber,
+              retained,
               timelineStepCount: stepCount || undefined,
               generatedMotions: true,
               schedule,
               onReady: () => {
-                if (isCurrent())
+                if (isCurrent()) {
+                  if (preserveLesson) {
+                    preserveLesson.frame?.remove();
+                    preserveLesson.frame = undefined;
+                    preserveLesson.cover.style.zIndex = '9999';
+                    setTimeout(() => {
+                      if (!isCurrent()) return;
+                      try {
+                        preloadNextLessonPage(preserveLesson);
+                      } catch {
+                        // Normal media reads still validate the asset during playback.
+                      }
+                    }, 0);
+                  }
                   void startTeaching().catch((error) => {
                     if (isCurrent()) {
                       stopAudio();
                       notice(String(error), true);
                     }
                   });
+                }
               },
               onExit: () => {
                 if (isCurrent()) {
                   stopAudio();
-                  notice('教学放映已停止');
+                  notice(getLanguage() === 'en' ? 'Teaching slideshow stopped.' : '教学放映已停止');
                 }
               },
               onError: (error) => {
@@ -975,6 +1316,12 @@ export function mountDeckwiseTeachingSidebar(
                 }
               },
             });
+            if (retained && preserveLesson) {
+              preserveLesson.retained = undefined;
+              preserveLesson.frame?.remove();
+              preserveLesson.frame = undefined;
+              preserveLesson.cover.style.zIndex = '9999';
+            }
           } finally {
             startingSlideshow = false;
           }
@@ -984,9 +1331,14 @@ export function mountDeckwiseTeachingSidebar(
           const pages = element('div');
           pages.dataset.playbackPages = '';
           pages.setAttribute('role', 'group');
-          pages.setAttribute('aria-label', '幻灯片翻页');
+          pages.setAttribute('aria-label', getLanguage() === 'en' ? 'Slideshow navigation' : '幻灯片翻页');
           const pageCount = element('span', `${view!.pageNumber} / ${view!.project.pages.length}`);
-          pageCount.setAttribute('aria-label', `第 ${view!.pageNumber} 页，共 ${view!.project.pages.length} 页`);
+          pageCount.setAttribute(
+            'aria-label',
+            getLanguage() === 'en'
+              ? `Slide ${view!.pageNumber} of ${view!.project.pages.length}`
+              : `第 ${view!.pageNumber} 页，共 ${view!.project.pages.length} 页`,
+          );
           const navigate = (number: number) => {
             if (number < 1 || number > view!.project.pages.length) return;
             if (lesson) {
@@ -1002,9 +1354,14 @@ export function mountDeckwiseTeachingSidebar(
             }
           };
           for (const [label, command, action, icon] of [
-            ['上一页', 'previous', () => navigate(view!.pageNumber - 1), 'previous'],
             [
-              '暂停播放',
+              getLanguage() === 'en' ? 'Previous slide' : '上一页',
+              'previous',
+              () => navigate(view!.pageNumber - 1),
+              'previous',
+            ],
+            [
+              getLanguage() === 'en' ? 'Pause playback' : '暂停播放',
               'toggle',
               () => {
                 if (previewMode === 'paused') {
@@ -1018,16 +1375,26 @@ export function mountDeckwiseTeachingSidebar(
               'pause',
             ],
             [
-              '跳到下一句',
+              getLanguage() === 'en' ? 'Skip to next sentence' : '跳到下一句',
               'skip',
               () => {
                 if (previewMode === 'playing' && currentSpeechDuration !== null) timeline?.seek(currentSpeechDuration);
               },
               'continue',
             ],
-            ['重播本页', 'replay', () => navigate(view!.pageNumber), 'replay'],
-            ['下一页', 'next', () => navigate(view!.pageNumber + 1), 'next'],
-            ['教师继续', 'teacher', () => timeline?.continueTeacher(), 'continue'],
+            [
+              getLanguage() === 'en' ? 'Replay slide' : '重播本页',
+              'replay',
+              () => navigate(view!.pageNumber),
+              'replay',
+            ],
+            [getLanguage() === 'en' ? 'Next slide' : '下一页', 'next', () => navigate(view!.pageNumber + 1), 'next'],
+            [
+              getLanguage() === 'en' ? 'Teacher continues' : '教师继续',
+              'teacher',
+              () => timeline?.continueTeacher(),
+              'continue',
+            ],
           ] as const) {
             const control = button(label, action);
             control.dataset.previewCommand = command;
@@ -1055,20 +1422,27 @@ export function mountDeckwiseTeachingSidebar(
           range.value = '0';
           range.step = '10';
           range.disabled = true;
-          range.setAttribute('aria-label', '当前讲解或媒体进度');
+          range.setAttribute(
+            'aria-label',
+            getLanguage() === 'en' ? 'Current narration or media progress' : '当前讲解或媒体进度',
+          );
           const time = element('output', '0:00 / 0:00');
           time.setAttribute('role', 'timer');
-          time.setAttribute('aria-label', '当前媒体时间');
+          time.setAttribute('aria-label', getLanguage() === 'en' ? 'Current media time' : '当前媒体时间');
           const seek = (ms: number) => timeline?.seek(Math.max(Number(range.min), Math.min(Number(range.max), ms)));
           range.addEventListener('input', () => seek(Number(range.value)));
-          const forward = button('快进 5 秒', () => seek(Number(range.value) + 5000), true);
+          const forward = button(
+            getLanguage() === 'en' ? 'Skip forward 5 seconds' : '快进 5 秒',
+            () => seek(Number(range.value) + 5000),
+            true,
+          );
           decorateTeachingButton(forward, 'forward', true);
           forward.dataset.previewCommand = 'forward';
           seekBar.append(speechSegment, range, forward, time);
           const exit = decorateTeachingButton(
-            button('退出教学放映', () => {
+            button(getLanguage() === 'en' ? 'Exit teaching slideshow' : '退出教学放映', () => {
               stopAudio();
-              notice('教学放映已停止');
+              notice(getLanguage() === 'en' ? 'Teaching slideshow stopped.' : '教学放映已停止');
             }),
             'close',
             true,
@@ -1080,8 +1454,12 @@ export function mountDeckwiseTeachingSidebar(
           controls.append(transport, seekBar, pages, exit, status);
           notice(
             nativeNodes.length
-              ? '正在按教学时间轴自动放映 PPT 动画与讲解'
-              : '正在播放讲解与原生动画；已关联的动画跟随讲解播放',
+              ? getLanguage() === 'en'
+                ? 'Playing PPT animations and narration automatically along the teaching timeline.'
+                : '正在按教学时间轴自动放映 PPT 动画与讲解'
+              : getLanguage() === 'en'
+                ? 'Playing narration and native animations. Linked animations follow the narration.'
+                : '正在播放讲解与原生动画；已关联的动画跟随讲解播放',
           );
           renderPreviewControls();
         } else await startTeaching();
@@ -1099,7 +1477,10 @@ export function mountDeckwiseTeachingSidebar(
             previewVideo.preload = 'metadata';
             previewVideo.hidden = true;
             previewVideo.style.cssText = 'width:100%;max-height:260px;background:#000;';
-            previewVideo.setAttribute('aria-label', '本页教学视频');
+            previewVideo.setAttribute(
+              'aria-label',
+              getLanguage() === 'en' ? 'Teaching video for this slide' : '本页教学视频',
+            );
             if (teachingSlideshow) {
               previewVideo.controls = false;
               previewVideo.style.cssText =
@@ -1121,8 +1502,12 @@ export function mountDeckwiseTeachingSidebar(
             bar.querySelector('output')!.textContent =
               `${clock(progress?.timeMs ?? 0)} / ${clock(progress?.durationMs ?? 0)}`;
             range.title = motionSteps.length
-              ? '动画同步播放支持向前快进；回看请重播本页'
-              : '拖动调整当前讲解或媒体进度';
+              ? getLanguage() === 'en'
+                ? 'You can skip forward in synced animation playback. Replay the slide to go back.'
+                : '动画同步播放支持向前快进；回看请重播本页'
+              : getLanguage() === 'en'
+                ? 'Drag to adjust the current narration or media position.'
+                : '拖动调整当前讲解或媒体进度';
           };
           timeline = shared.createTeachingTimelinePreview({
             video: previewVideo ?? undefined,
@@ -1143,10 +1528,24 @@ export function mountDeckwiseTeachingSidebar(
               previewMode = mode;
               teachingSlideshow?.setPlaying(mode === 'playing');
               renderPreviewControls();
-              if (mode === 'waiting_interaction') notice('等待教师继续，点击「教师继续」后播放下一段');
-              else if (mode === 'paused') notice('本页教学已暂停');
+              if (mode === 'waiting_interaction')
+                notice(
+                  getLanguage() === 'en'
+                    ? 'Waiting for the teacher. Select Teacher continues to play the next segment.'
+                    : '等待教师继续，点击「教师继续」后播放下一段',
+                );
+              else if (mode === 'paused')
+                notice(getLanguage() === 'en' ? 'Teaching for this slide is paused.' : '本页教学已暂停');
               else if (mode === 'playing')
-                notice(teachingSlideshow ? '正在幻灯片放映' : '正在画布预览；PPT 动画请使用原生动画预览');
+                notice(
+                  teachingSlideshow
+                    ? getLanguage() === 'en'
+                      ? 'Slideshow playing'
+                      : '正在幻灯片放映'
+                    : getLanguage() === 'en'
+                      ? 'Previewing on the canvas. Use the native animation preview for PPT animations.'
+                      : '正在画布预览；PPT 动画请使用原生动画预览',
+                );
             },
             onMediaProgress: updateMediaProgress,
             onProgress(progress) {
@@ -1181,7 +1580,7 @@ export function mountDeckwiseTeachingSidebar(
               if (!question || !isCurrent()) return;
               const card = element('section');
               card.dataset.teachingQuestion = question.checkpointId;
-              card.setAttribute('aria-label', '课堂提问');
+              card.setAttribute('aria-label', getLanguage() === 'en' ? 'Classroom question' : '课堂提问');
               card.style.cssText =
                 'max-width:600px;max-height:60vh;overflow:auto;background:white;color:#222;padding:16px;';
               if (teachingSlideshow)
@@ -1193,7 +1592,18 @@ export function mountDeckwiseTeachingSidebar(
                 const choices = element('fieldset'),
                   result = element('p');
                 result.setAttribute('role', 'status');
-                choices.append(element('legend', response.options.length ? '选择答案' : '课堂回应'));
+                choices.append(
+                  element(
+                    'legend',
+                    response.options.length
+                      ? getLanguage() === 'en'
+                        ? 'Choose an answer'
+                        : '选择答案'
+                      : getLanguage() === 'en'
+                        ? 'Class response'
+                        : '课堂回应',
+                  ),
+                );
                 if (response.options.length) {
                   const selected = new Set<number>();
                   for (const [index, option] of response.options.entries()) {
@@ -1212,31 +1622,48 @@ export function mountDeckwiseTeachingSidebar(
                     choices.append(label);
                   }
                   choices.append(
-                    button('检查答案', () => {
+                    button(getLanguage() === 'en' ? 'Check answer' : '检查答案', () => {
                       result.textContent = !selected.size
-                        ? '请先选择答案'
+                        ? getLanguage() === 'en'
+                          ? 'Choose an answer first.'
+                          : '请先选择答案'
                         : shared.evaluateQuestionAnswer(response, [...selected])
-                          ? '回答正确'
-                          : '再想一想，可以重新选择';
+                          ? getLanguage() === 'en'
+                            ? 'Correct'
+                            : '回答正确'
+                          : getLanguage() === 'en'
+                            ? 'Try again. You can change your answer.'
+                            : '再想一想，可以重新选择';
                     }),
                     result,
                   );
                 } else {
                   const field = element('textarea');
                   field.maxLength = 4000;
-                  field.setAttribute('aria-label', '课堂回应');
-                  choices.append(field, element('p', '讨论或完成活动后，由教师结合参考答案评价。'));
+                  field.setAttribute('aria-label', getLanguage() === 'en' ? 'Class response' : '课堂回应');
+                  choices.append(
+                    field,
+                    element(
+                      'p',
+                      getLanguage() === 'en'
+                        ? 'After the discussion or activity, the teacher can assess responses using the reference answer.'
+                        : '讨论或完成活动后，由教师结合参考答案评价。',
+                    ),
+                  );
                 }
                 card.append(choices);
               }
               const answer = element('details');
-              answer.append(element('summary', '参考答案'), element('p', question.referenceAnswer.summary));
+              answer.append(
+                element('summary', getLanguage() === 'en' ? 'Reference answer' : '参考答案'),
+                element('p', question.referenceAnswer.summary),
+              );
               const points = element('ul');
               for (const point of question.referenceAnswer.keyPoints) points.append(element('li', point));
               answer.append(points);
               card.append(
                 answer,
-                button('继续教学', () => timeline?.continueTeacher()),
+                button(getLanguage() === 'en' ? 'Continue teaching' : '继续教学', () => timeline?.continueTeacher()),
               );
               parent.append(card);
             },
@@ -1245,7 +1672,12 @@ export function mountDeckwiseTeachingSidebar(
               if (speechSegment) {
                 const index = speechIds.indexOf(id);
                 speechSegment.hidden = index < 0;
-                speechSegment.textContent = index < 0 ? '' : `讲解 ${index + 1}/${speechIds.length}`;
+                speechSegment.textContent =
+                  index < 0
+                    ? ''
+                    : getLanguage() === 'en'
+                      ? `Narration ${index + 1}/${speechIds.length}`
+                      : `讲解 ${index + 1}/${speechIds.length}`;
               }
               panel?.querySelectorAll<HTMLElement>('[data-action-id]').forEach((node) => {
                 if (node.dataset.actionId === id) node.dataset.playing = '';
@@ -1257,15 +1689,26 @@ export function mountDeckwiseTeachingSidebar(
                 if (nativeNodes.length) {
                   assertNativeTeachingAnimations(view!.pageNumber);
                   stopAudio();
-                  notice(`播放失败：${error.message}。请重新开始教学放映。`, true);
-                } else notice(`播放失败：${error.message}。可继续重试或停止预览。`, true);
+                  notice(
+                    getLanguage() === 'en'
+                      ? `Playback failed: ${error.message}. Restart the teaching slideshow.`
+                      : `播放失败：${error.message}。请重新开始教学放映。`,
+                    true,
+                  );
+                } else
+                  notice(
+                    getLanguage() === 'en'
+                      ? `Playback failed: ${error.message}. Retry or stop the preview.`
+                      : `播放失败：${error.message}。可继续重试或停止预览。`,
+                    true,
+                  );
               }
             },
             onComplete() {
               if (isCurrent()) {
                 const finish = preserveLesson?.finishPage;
                 stopAudio(preserveLesson);
-                notice('本页教学播放完成');
+                notice(getLanguage() === 'en' ? 'Teaching playback finished for this slide.' : '本页教学播放完成');
                 finish?.();
               }
             },
@@ -1287,6 +1730,16 @@ export function mountDeckwiseTeachingSidebar(
       await run(saveCurrent);
       if (changed() || busy || running || draftError || !view || !context) return;
     }
+    const incomplete = view.project.pages.findIndex((entry, index) => index + 1 >= startPage && needsQuestion(entry));
+    if (incomplete >= 0) {
+      notice(
+        getLanguage() === 'en'
+          ? `Save the question on slide ${incomplete + 1} to play the lesson.`
+          : `请先保存第 ${incomplete + 1} 页的题目，再放映整课教学`,
+        true,
+      );
+      return;
+    }
     const api = getEditorApi() as any;
     const slides = api?.WordControl?.m_oLogicDocument?.Slides;
     const source = view.project.source?.sha256;
@@ -1299,23 +1752,30 @@ export function mountDeckwiseTeachingSidebar(
       new Set(pageIds).size !== pageIds.length ||
       typeof api.goToPage !== 'function'
     ) {
-      notice('请先保存并重新打开完整课件，再放映整课教学', true);
+      notice(
+        getLanguage() === 'en'
+          ? 'Save and reopen the complete PPT before playing the full lesson.'
+          : '请先保存并重新打开完整课件，再放映整课教学',
+        true,
+      );
       return;
     }
     const savedSlides = [...slides],
       initialPage = context.page;
     const cover = element('section');
     cover.dataset.teachingLesson = '';
-    cover.setAttribute('aria-label', '整课教学放映');
+    cover.setAttribute('aria-label', getLanguage() === 'en' ? 'Full lesson slideshow' : '整课教学放映');
     cover.style.cssText =
-      'position:fixed;inset:0;z-index:9999;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;gap:16px;';
+      'position:fixed;inset:0;z-index:9999;background:#111;color:#fff;display:flex;align-items:center;justify-content:center;gap:8px;padding:12px;';
     const status = element('span');
     status.setAttribute('role', 'status');
     const stop = () => {
       stopAudio();
-      notice('整课教学放映已停止');
+      notice(getLanguage() === 'en' ? 'Full lesson playback stopped.' : '整课教学放映已停止');
     };
-    const stopButton = button('停止整课放映', stop);
+    const stopButton = button(getLanguage() === 'en' ? 'Stop full lesson playback' : '停止整课放映', stop);
+    status.style.cssText = stopButton.style.cssText =
+      'position:relative;background:#1c2027;color:#fff;border:1px solid #424750;border-radius:6px;padding:6px 9px;';
     cover.append(status, stopButton);
     cover.addEventListener('keydown', (event) => {
       if (event.key === 'Escape') stop();
@@ -1327,7 +1787,23 @@ export function mountDeckwiseTeachingSidebar(
     });
     nativeDocument!.body.append(cover);
     stopButton.focus();
-    const current: LessonRun = { cover, page: 0, total: slides.length, navigating: false };
+    const current: LessonRun = {
+      cover,
+      page: 0,
+      total: slides.length,
+      navigating: false,
+      continuous: hasNativeTeaching() && typeof api.DemonstrationGoToSlide === 'function' && !localDrafts.size,
+    };
+    if (current.continuous) {
+      const initialView = view;
+      const initialActions = actions;
+      const initialBaseline = baseline;
+      current.restorePage = () => {
+        view = initialView;
+        actions = initialActions;
+        baseline = initialBaseline;
+      };
+    }
     lesson = current;
     let completed = false;
     const assertCurrent = () => {
@@ -1339,7 +1815,9 @@ export function mountDeckwiseTeachingSidebar(
         actualSlides?.length !== savedSlides.length ||
         savedSlides.some((slide, index) => actualSlides[index] !== slide)
       )
-        throw new Error('整课放映来源已变化');
+        throw new Error(
+          getLanguage() === 'en' ? 'The source changed during full lesson playback.' : '整课放映来源已变化',
+        );
     };
     try {
       stopAudio(current);
@@ -1347,19 +1825,49 @@ export function mountDeckwiseTeachingSidebar(
         current.targetPage = undefined;
         assertCurrent();
         current.page = number;
-        status.textContent = `正在准备第 ${number}/${current.total} 页教学…`;
+        status.textContent =
+          getLanguage() === 'en'
+            ? `Preparing teaching for slide ${number}/${current.total}…`
+            : `正在准备第 ${number}/${current.total} 页教学…`;
         current.navigating = true;
         try {
-          api.goToPage(number - 1);
-          const target = deckwiseEditorBridge.getContext(binding);
-          if (target.page !== number) throw new Error('无法切换到整课放映的目标页');
-          await load(target, current);
+          if (current.continuous) {
+            const native = await routeNativeTeaching('open', {}, number);
+            assertCurrent();
+            const next = native?.value as View | undefined;
+            if (
+              next?.pageId !== pageIds[number - 1] ||
+              next.project.teachingRevision !== revision ||
+              next.project.source?.sha256 !== source ||
+              localDrafts.has(next.pageId)
+            )
+              throw new Error(
+                getLanguage() === 'en' ? 'The presentation changed during playback.' : '整课放映来源已变化',
+              );
+            view = next;
+            actions = structuredClone(page()!.actions);
+            baseline = JSON.stringify(actions);
+          } else {
+            api.goToPage(number - 1);
+            const target = deckwiseEditorBridge.getContext(binding);
+            if (target.page !== number)
+              throw new Error(
+                getLanguage() === 'en' ? 'Could not move to the target slide.' : '无法切换到整课放映的目标页',
+              );
+            await load(target, current);
+            const actual = deckwiseEditorBridge.getContext(binding);
+            if (actual.page !== number || actual.editGeneration !== target.editGeneration)
+              throw new Error(
+                getLanguage() === 'en' ? 'The presentation changed during playback.' : '整课放映来源已变化',
+              );
+          }
           assertCurrent();
-          const actual = deckwiseEditorBridge.getContext(binding);
-          if (!view) throw new Error(statusText || '无法读取目标页教学');
+          if (!view)
+            throw new Error(
+              statusText ||
+                (getLanguage() === 'en' ? 'Could not load teaching for the target slide.' : '无法读取目标页教学'),
+            );
           if (
-            actual.page !== number ||
-            actual.editGeneration !== target.editGeneration ||
             view.pageNumber !== number ||
             view.project.source?.sha256 !== source ||
             view.project.teachingRevision !== revision ||
@@ -1367,7 +1875,11 @@ export function mountDeckwiseTeachingSidebar(
             changed() ||
             draftError
           )
-            throw new Error('课件或教学版本已变化，或存在未保存的教学草稿；整课放映已停止');
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'The PPT or teaching version changed, or there is an unsaved draft. Full lesson playback stopped.'
+                : '课件或教学版本已变化，或存在未保存的教学草稿；整课放映已停止',
+            );
         } finally {
           current.navigating = false;
         }
@@ -1382,26 +1894,47 @@ export function mountDeckwiseTeachingSidebar(
         });
         await playTimeline(true, current);
         assertCurrent();
-        if (!teachingSlideshow && !finished) throw new Error(statusText || `第 ${number} 页教学未能启动`);
+        if (!teachingSlideshow && !finished)
+          throw new Error(
+            statusText ||
+              (getLanguage() === 'en'
+                ? `Could not start teaching playback for slide ${number}.`
+                : `第 ${number} 页教学未能启动`),
+          );
         const failure = await done;
         if (failure) throw failure;
         current.finishPage = undefined;
       }
       assertCurrent();
       completed = true;
-      lesson = null;
-      cover.remove();
+      stopAudio();
       // Restore only after a successful owned run, never after manual navigation or cancellation.
       api.goToPage(initialPage! - 1);
       await load(deckwiseEditorBridge.getContext(binding));
-      if (!view) throw new Error(statusText || '原编辑页读取失败');
-      notice('整课教学放映完成');
+      if (!view)
+        throw new Error(
+          statusText || (getLanguage() === 'en' ? 'Could not reload the original slide.' : '原编辑页读取失败'),
+        );
+      notice(getLanguage() === 'en' ? 'Full lesson playback finished.' : '整课教学放映完成');
     } catch (error) {
       if (lesson === current) {
         stopAudio();
-        notice(`第 ${current.page}/${current.total} 页放映停止：${String(error)}`, true);
-      } else if (completed && !disposed) notice(`整课已放映完成，但返回编辑页失败：${String(error)}`, true);
+        notice(
+          getLanguage() === 'en'
+            ? `Playback stopped on slide ${current.page}/${current.total}: ${String(error)}`
+            : `第 ${current.page}/${current.total} 页放映停止：${String(error)}`,
+          true,
+        );
+      } else if (completed && !disposed)
+        notice(
+          getLanguage() === 'en'
+            ? `Full lesson playback finished, but the editor could not return to the original slide: ${String(error)}`
+            : `整课已放映完成，但返回编辑页失败：${String(error)}`,
+          true,
+        );
     } finally {
+      if (!lesson && deferredCatalogs && !disposed && !busy && view && !changed() && !draftError && !statusError)
+        await load(deckwiseEditorBridge.getContext(binding));
       renderControls();
     }
   };
@@ -1423,10 +1956,12 @@ export function mountDeckwiseTeachingSidebar(
     form.hidden = true;
     let editingId: string | null = null;
     const kind = element('select');
-    kind.setAttribute('aria-label', '教学提示类型');
+    kind.setAttribute('aria-label', getLanguage() === 'en' ? 'Teaching cue type' : '教学提示类型');
     kind.append(new Option(t('teachingSpotlight'), 'spotlight'), new Option(t('teachingHighlight'), 'highlight'));
     const targets = element('fieldset');
-    targets.append(element('legend', '目标对象（可多选）'));
+    targets.append(
+      element('legend', getLanguage() === 'en' ? 'Target objects (select multiple)' : '目标对象（可多选）'),
+    );
     targets.append(element('p', t('teachingObjectPickerHint')));
     const choices = objectViews.map((object) => {
       const check = element('input');
@@ -1455,19 +1990,26 @@ export function mountDeckwiseTeachingSidebar(
       input.setAttribute('aria-label', name);
     }
     const style = element('select');
-    style.setAttribute('aria-label', '高亮样式');
-    style.append(new Option('描边', 'outline'), new Option('填充', 'fill'), new Option('发光', 'glow'));
+    style.setAttribute('aria-label', getLanguage() === 'en' ? 'Highlight style' : '高亮样式');
+    style.append(
+      new Option(getLanguage() === 'en' ? 'Outline' : '描边', 'outline'),
+      new Option(getLanguage() === 'en' ? 'Fill' : '填充', 'fill'),
+      new Option(getLanguage() === 'en' ? 'Glow' : '发光', 'glow'),
+    );
     const color = element('input');
     color.type = 'color';
-    color.setAttribute('aria-label', '高亮颜色');
+    color.setAttribute('aria-label', getLanguage() === 'en' ? 'Highlight color' : '高亮颜色');
     const opacity = element('input');
     opacity.type = 'number';
     opacity.min = '0';
     opacity.max = '100';
     opacity.step = '1';
-    opacity.setAttribute('aria-label', '效果不透明度百分比');
+    opacity.setAttribute('aria-label', getLanguage() === 'en' ? 'Effect opacity (%)' : '效果不透明度百分比');
     const highlight = element('div');
-    highlight.append(field('高亮样式', style), field('高亮颜色', color));
+    highlight.append(
+      field(getLanguage() === 'en' ? 'Highlight style' : '高亮样式', style),
+      field(getLanguage() === 'en' ? 'Highlight color' : '高亮颜色', color),
+    );
     kind.addEventListener('change', () => {
       highlight.hidden = kind.value !== 'highlight';
     });
@@ -1492,7 +2034,12 @@ export function mountDeckwiseTeachingSidebar(
           alpha > 100 ||
           (!editingId && cues.length >= 200)
         ) {
-          notice('请选择目标对象，并填写有效的时间和不透明度', true);
+          notice(
+            getLanguage() === 'en'
+              ? 'Select target objects and enter valid timing and opacity.'
+              : '请选择目标对象，并填写有效的时间和不透明度',
+            true,
+          );
           return;
         }
         const cue: AttentionCue = {
@@ -1521,7 +2068,11 @@ export function mountDeckwiseTeachingSidebar(
               : entry,
           ),
         );
-        notice('效果已加入本页教学草稿；可直接预览，保存教学后保留');
+        notice(
+          getLanguage() === 'en'
+            ? 'The effect was added to this slide’s teaching draft. You can preview it now and save it with the teaching changes.'
+            : '效果已加入本页教学草稿；可直接预览，保存教学后保留',
+        );
       },
       !allowed,
     );
@@ -1586,23 +2137,38 @@ export function mountDeckwiseTeachingSidebar(
         ),
         element(
           'p',
-          ids.map((id) => objectViews.find((object) => object.objectId === id)?.name || '对象映射待确认').join('、'),
+          ids
+            .map(
+              (id) =>
+                objectViews.find((object) => object.objectId === id)?.name ||
+                (getLanguage() === 'en' ? 'Object mapping needs confirmation' : '对象映射待确认'),
+            )
+            .join('、'),
         ),
         button(
-          '预览此提示',
+          getLanguage() === 'en' ? 'Preview this cue' : '预览此提示',
           () =>
             void run(async () => {
-              if (nativeSlideshow) throw new Error('请先退出幻灯片放映，再预览教学效果');
+              if (nativeSlideshow)
+                throw new Error(
+                  getLanguage() === 'en'
+                    ? 'Exit the slideshow before previewing a teaching effect.'
+                    : '请先退出幻灯片放映，再预览教学效果',
+                );
               stopAudio();
               const preview = await previewAttention();
               preview.show([cue]);
-              notice('画布正在预览此效果；点击停止预览可关闭');
+              notice(
+                getLanguage() === 'en'
+                  ? 'Previewing this effect on the canvas. Select Stop preview to end it.'
+                  : '画布正在预览此效果；点击停止预览可关闭',
+              );
             }),
           busy,
         ),
-        button('编辑此提示', () => openForm(cue), !allowed),
+        button(getLanguage() === 'en' ? 'Edit this cue' : '编辑此提示', () => openForm(cue), !allowed),
         button(
-          '删除此提示',
+          getLanguage() === 'en' ? 'Delete this cue' : '删除此提示',
           () =>
             edit(
               actions.map((entry, i) =>
@@ -1640,11 +2206,15 @@ export function mountDeckwiseTeachingSidebar(
     formActions.append(submit, cancel);
     form.append(
       kind,
-      button('使用画布选中对象', () => {
+      button(getLanguage() === 'en' ? 'Use selected canvas objects' : '使用画布选中对象', () => {
         try {
           const current = deckwiseEditorBridge.getContext(binding);
           if (typeof current.page !== 'number' || current.page !== view?.pageNumber)
-            throw new Error('页面已切换，请等待教学数据更新');
+            throw new Error(
+              getLanguage() === 'en'
+                ? 'The slide changed. Wait for teaching data to refresh.'
+                : '页面已切换，请等待教学数据更新',
+            );
           const api = getEditorApi() as any,
             logic = api?.WordControl?.m_oLogicDocument;
           const ids = selectedAttentionTargets(
@@ -1655,7 +2225,7 @@ export function mountDeckwiseTeachingSidebar(
           choices.forEach((choice) => {
             choice.checked = ids.includes(choice.value);
           });
-          notice(`已选择 ${ids.length} 个画布对象`);
+          notice(getLanguage() === 'en' ? `Selected ${ids.length} canvas objects` : `已选择 ${ids.length} 个画布对象`);
         } catch (error) {
           notice(String(error), true);
         }
@@ -1664,7 +2234,12 @@ export function mountDeckwiseTeachingSidebar(
       field(t('teachingStartSeconds'), start),
       field(t('teachingEndSeconds'), end),
       highlight,
-      field('不透明度（%，聚光为背景遮罩）', opacity),
+      field(
+        getLanguage() === 'en'
+          ? 'Opacity (%, for spotlight use the backdrop opacity)'
+          : '不透明度（%，聚光为背景遮罩）',
+        opacity,
+      ),
       formActions,
     );
     const effectActions = element('div');
@@ -1742,13 +2317,23 @@ export function mountDeckwiseTeachingSidebar(
     );
     if (allowed && objects.length) section.append(form);
     section.append(
-      element('p', '选择画布对象或勾选目标，设置时间后添加；试听讲解时效果随音频播放。PPT 动画使用原生动画选项卡。'),
+      element(
+        'p',
+        getLanguage() === 'en'
+          ? 'Select objects on the canvas or from the list, then set timing and add the effect. Effects play with the narration audio. Edit PPT animations on the Animations tab.'
+          : '选择画布对象或勾选目标，设置时间后添加；试听讲解时效果随音频播放。PPT 动画使用原生动画选项卡。',
+      ),
     );
     section.lastElementChild?.classList.add('teaching-attention-hint');
     return section;
   }
   async function previewMedia(action: Action, autoplay: boolean) {
-    if (nativeSlideshow) throw new Error('请先退出原生幻灯片放映，再试听语音');
+    if (nativeSlideshow)
+      throw new Error(
+        getLanguage() === 'en'
+          ? 'Exit the native slideshow before previewing the audio.'
+          : '请先退出原生幻灯片放映，再试听语音',
+      );
     const requestId = previewRequest;
     if (changed()) await saveCurrent();
     if (requestId !== previewRequest || nativeSlideshow || disposed) return;
@@ -1823,18 +2408,24 @@ export function mountDeckwiseTeachingSidebar(
   function speechCard(action: Action, index: number) {
     const card = element('article');
     card.dataset.actionId = action.id;
-    card.append(element('strong', `${index + 1} · 讲解与语音`));
+    card.append(
+      element('strong', getLanguage() === 'en' ? `${index + 1} · Narration and audio` : `${index + 1} · 讲解与语音`),
+    );
     const text = element('textarea');
     text.rows = 1;
     text.className = 'teaching-speech-text';
     text.value = action.text;
     text.disabled = !editable();
-    text.setAttribute('aria-label', `第 ${index + 1} 段讲解`);
+    text.setAttribute(
+      'aria-label',
+      getLanguage() === 'en' ? `Narration segment ${index + 1}` : `第 ${index + 1} 段讲解`,
+    );
     text.addEventListener('select', () => {
       if (text.selectionEnd > text.selectionStart)
         speechSelections.set(action.id, { start: text.selectionStart, end: text.selectionEnd });
     });
     text.addEventListener('input', () => {
+      if (actions[index]?.id !== action.id) return;
       const next: Action = { ...actions[index], text: text.value };
       for (const key of [
         'audioId',
@@ -1856,23 +2447,30 @@ export function mountDeckwiseTeachingSidebar(
       }
       speechSelections.delete(action.id);
       stopAudio();
-      edit(
+      const saved = edit(
         actions.map((entry, i) => (i === index ? next : entry)),
         false,
       );
+      if (!saved) return;
       const summary = [...(panel?.querySelectorAll<HTMLElement>('.teaching-flow article') ?? [])]
         .find((node) => node.dataset.actionId === action.id)
         ?.querySelector('.teaching-step-summary');
       if (summary) summary.textContent = text.value || t('teachingEmptySpeech');
       panel!.querySelector('[data-teaching-inspector] [data-audio-status]')!.textContent =
-        '讲解已修改，保存后可重新生成语音；原语音已失效，选词动画需重新定位';
+        getLanguage() === 'en'
+          ? 'The narration changed. Save before regenerating audio. The old audio is out of date, and linked animations must be repositioned.'
+          : '讲解已修改，保存后可重新生成语音；原语音已失效，选词动画需重新定位';
     });
     card.append(text);
     const status = element(
       'p',
       action.audioAssetId
-        ? `语音已就绪${action.durationMs ? ` · ${(action.durationMs / 1000).toFixed(1)} 秒` : ''}`
-        : '尚未生成语音',
+        ? getLanguage() === 'en'
+          ? `Audio ready${action.durationMs ? (getLanguage() === 'en' ? ` · ${(action.durationMs / 1000).toFixed(1)} s` : ` · ${(action.durationMs / 1000).toFixed(1)} 秒`) : ''}`
+          : `语音已就绪${action.durationMs ? (getLanguage() === 'en' ? ` · ${(action.durationMs / 1000).toFixed(1)} s` : ` · ${(action.durationMs / 1000).toFixed(1)} 秒`) : ''}`
+        : getLanguage() === 'en'
+          ? 'Audio not generated'
+          : '尚未生成语音',
     );
     status.dataset.audioStatus = '';
     const voiceStatus = element('div');
@@ -1881,7 +2479,7 @@ export function mountDeckwiseTeachingSidebar(
     if (action.audioAssetId)
       voiceStatus.append(
         button(
-          '试听语音',
+          getLanguage() === 'en' ? 'Preview audio' : '试听语音',
           () =>
             void run(async () => {
               await previewMedia(action, true);
@@ -1939,15 +2537,15 @@ export function mountDeckwiseTeachingSidebar(
     pauseLabel.title = t('teachingAfterHint');
     card.append(voiceStatus, pauseLabel, pauseHint);
     const voice = element('details');
-    voice.append(element('summary', '语音设置与生成'));
+    voice.append(element('summary', getLanguage() === 'en' ? 'Voice settings and generation' : '语音设置与生成'));
     const modelSelect = element('select');
-    modelSelect.setAttribute('aria-label', '语音模型');
-    modelSelect.append(new Option('选择语音模型', ''));
+    modelSelect.setAttribute('aria-label', getLanguage() === 'en' ? 'Voice model' : '语音模型');
+    modelSelect.append(new Option(getLanguage() === 'en' ? 'Select a voice model' : '选择语音模型', ''));
     models.forEach((model) => modelSelect.append(new Option(model.model, model.model)));
     const voiceSelect = element('select');
-    voiceSelect.setAttribute('aria-label', '音色');
+    voiceSelect.setAttribute('aria-label', getLanguage() === 'en' ? 'Voice' : '音色');
     const populateVoices = () => {
-      voiceSelect.replaceChildren(new Option('服务默认音色', ''));
+      voiceSelect.replaceChildren(new Option(getLanguage() === 'en' ? 'Provider default voice' : '服务默认音色', ''));
       models
         .find((model) => model.model === modelSelect.value)
         ?.voices.forEach((value) => voiceSelect.append(new Option(value, value)));
@@ -1958,13 +2556,16 @@ export function mountDeckwiseTeachingSidebar(
       modelSelect,
       voiceSelect,
       button(
-        '获取生成报价',
+        getLanguage() === 'en' ? 'Get an audio quote' : '获取生成报价',
         () =>
           void run(async () => {
-            if (changed()) throw new Error('请先保存讲解，再生成语音');
+            if (changed())
+              throw new Error(
+                getLanguage() === 'en' ? 'Save the narration before generating audio.' : '请先保存讲解，再生成语音',
+              );
             const selected = models.find((model) => model.model === modelSelect.value);
             if (!selected || (!voiceSelect.value && !selected.providerDefaultVoice))
-              throw new Error('请选择可用模型和音色');
+              throw new Error(getLanguage() === 'en' ? 'Choose an available model and voice.' : '请选择可用模型和音色');
             const prepared = await request('tts:prepare', {
               ...scope(),
               actionId: action.id,
@@ -1974,31 +2575,44 @@ export function mountDeckwiseTeachingSidebar(
             const quote = await request('tts:quote', { ...scope(), intentId: prepared.intentId });
             const target = scope();
             // This explicit paid action never runs during automatic reads or retries.
-            const confirm = button(`确认生成（最多 ${quote.maxPoints} 点）`, () => {
-              confirm.disabled = true;
-              void run(async () => {
-                if (
-                  changed() ||
-                  draftError ||
-                  !view ||
-                  target.viewId !== view.viewId ||
-                  target.expectedTeachingRevision !== view.project.teachingRevision
-                )
-                  throw new Error('讲解或页面已变化，请保存后重新获取报价');
-                const task = await request('tts:submit', {
-                  ...target,
-                  intentId: prepared.intentId,
-                  quoteId: quote.quoteId,
+            const confirm = button(
+              getLanguage() === 'en'
+                ? `Confirm audio generation (up to ${quote.maxPoints} points)`
+                : `确认生成（最多 ${quote.maxPoints} 点）`,
+              () => {
+                confirm.disabled = true;
+                void run(async () => {
+                  if (
+                    changed() ||
+                    draftError ||
+                    !view ||
+                    target.viewId !== view.viewId ||
+                    target.expectedTeachingRevision !== view.project.teachingRevision
+                  )
+                    throw new Error(
+                      getLanguage() === 'en'
+                        ? 'The slide or narration changed. Save and request a new quote.'
+                        : '讲解或页面已变化，请保存后重新获取报价',
+                    );
+                  const task = await request('tts:submit', {
+                    ...target,
+                    intentId: prepared.intentId,
+                    quoteId: quote.quoteId,
+                  });
+                  tasks = [...tasks.filter((entry) => entry.intentId !== task.intentId), task];
+                  render();
                 });
-                tasks = [...tasks.filter((entry) => entry.intentId !== task.intentId), task];
-                render();
-              });
-            });
+              },
+            );
             const currentInspector = panel?.querySelector<HTMLElement>('[data-teaching-inspector]');
             if (!currentInspector || currentInspector.dataset.actionId !== action.id)
               throw new Error('Teaching selection changed');
             currentInspector.append(confirm);
-            notice('报价已就绪，点击确认后才会生成收费语音');
+            notice(
+              getLanguage() === 'en'
+                ? 'The quote is ready. Confirm to generate the audio and charge points.'
+                : '报价已就绪，点击确认后才会生成收费语音',
+            );
           }),
         !editable() || changed(),
       ),
@@ -2018,11 +2632,14 @@ export function mountDeckwiseTeachingSidebar(
                 : t('teachingVoicePrepared'),
         ),
       );
-      const technical = element('small', `${task.model} · ${task.voice ?? '默认音色'}`);
+      const technical = element(
+        'small',
+        `${task.model} · ${task.voice ?? (getLanguage() === 'en' ? 'Default voice' : '默认音色')}`,
+      );
       row.append(technical);
       row.append(
         button(
-          '检查生成结果',
+          getLanguage() === 'en' ? 'Check generation result' : '检查生成结果',
           () =>
             void run(async () => {
               const next = await request('tts:status', { ...scope(), intentId: task.intentId });
@@ -2035,7 +2652,7 @@ export function mountDeckwiseTeachingSidebar(
       if (task.task?.state === 'ready' && task.current)
         row.append(
           button(
-            '使用生成的语音',
+            getLanguage() === 'en' ? 'Use generated audio' : '使用生成的语音',
             () =>
               void run(async () => {
                 await request('tts:archive', { ...scope(), intentId: task.intentId });
@@ -2050,7 +2667,12 @@ export function mountDeckwiseTeachingSidebar(
   }
   const adoptMedia = (media: Media) =>
     void run(async () => {
-      if (!view || changed() || draftError || media.inPage) throw new Error('请先保存本页教学，再加入已有素材');
+      if (!view || changed() || draftError || media.inPage)
+        throw new Error(
+          getLanguage() === 'en'
+            ? 'Save teaching for this slide before adding existing media.'
+            : '请先保存本页教学，再加入已有素材',
+        );
       const token = epoch,
         key = `${view.viewId}:${view.project.teachingRevision}:${media.kind}:${media.intentId}`;
       if (mediaAdoption?.key !== key) mediaAdoption = { key, actionId: crypto.randomUUID() };
@@ -2065,26 +2687,37 @@ export function mountDeckwiseTeachingSidebar(
       mediaAdoption = null;
       if (media.kind === 'music') media.inPage = true;
       await applyView(result);
-      notice('已有素材已加入本页，可调整播放顺序');
+      notice(
+        getLanguage() === 'en'
+          ? 'Existing media added to this slide. You can adjust the playback order.'
+          : '已有素材已加入本页，可调整播放顺序',
+      );
     });
 
   function renderMediaLibrary() {
     const details = element('details');
-    details.append(element('summary', '添加已有音乐或视频'));
+    details.append(element('summary', getLanguage() === 'en' ? 'Add existing music or video' : '添加已有音乐或视频'));
     if (!mediaLibrary.length) {
-      details.append(element('p', '当前会话暂无可用的已归档音乐或视频。可在主 Chat 中生成后刷新。'));
+      details.append(
+        element(
+          'p',
+          getLanguage() === 'en'
+            ? 'No archived music or video in this session. Generate it in the main chat, then refresh.'
+            : '当前会话暂无可用的已归档音乐或视频。可在主 Chat 中生成后刷新。',
+        ),
+      );
       return details;
     }
     const select = element('select');
     select.dataset.mediaLibrary = '';
-    select.setAttribute('aria-label', '已有音乐和视频');
-    const placeholder = element('option', '选择已有素材');
+    select.setAttribute('aria-label', getLanguage() === 'en' ? 'Existing music and video' : '已有音乐和视频');
+    const placeholder = element('option', getLanguage() === 'en' ? 'Select existing media' : '选择已有素材');
     placeholder.value = '';
     select.append(placeholder);
     mediaLibrary.forEach((media, index) => {
       const option = element(
         'option',
-        `${media.kind === 'music' ? '音乐' : '视频'} · ${media.title.slice(0, 120)}${media.inPage ? '（已在本页）' : ''}`,
+        `${media.kind === 'music' ? (getLanguage() === 'en' ? 'Music' : '音乐') : getLanguage() === 'en' ? 'Video' : '视频'} · ${media.title.slice(0, 120)}${media.inPage ? (getLanguage() === 'en' ? ' (already on this slide)' : '（已在本页）') : ''}`,
       );
       option.value = String(index);
       option.disabled = media.inPage;
@@ -2095,7 +2728,7 @@ export function mountDeckwiseTeachingSidebar(
       renderControls();
     });
     const add = button(
-      '加入当前页',
+      getLanguage() === 'en' ? 'Add to current slide' : '加入当前页',
       () => {
         if (select.value) {
           const media = mediaLibrary[Number(select.value)];
@@ -2105,7 +2738,16 @@ export function mountDeckwiseTeachingSidebar(
       true,
     );
     add.dataset.adoptMedia = '';
-    details.append(select, add, element('p', '复用已有文件，不会重新生成。加入后可在时间轴中移动或删除。'));
+    details.append(
+      select,
+      add,
+      element(
+        'p',
+        getLanguage() === 'en'
+          ? 'Uses an existing file. Move or remove it from the timeline after adding it.'
+          : '复用已有文件，不会重新生成。加入后可在时间轴中移动或删除。',
+      ),
+    );
     return details;
   }
 
@@ -2148,10 +2790,232 @@ export function mountDeckwiseTeachingSidebar(
     selectedActionId = id;
     edit(next);
   }
+  async function updateManualPage(
+    operation: 'page-insert' | 'manual-assessment-write',
+    args: Record<string, unknown>,
+    target: Context,
+  ) {
+    const api = getEditorApi();
+    if (operation === 'page-insert' && typeof api?.goToPage !== 'function')
+      throw new Error('Slide navigation is unavailable');
+    writingManualPage = true;
+    try {
+      const next: View = await request(operation, { ...scope(), ...args }, target);
+      if (next.pageNumber !== target.page && typeof api?.goToPage === 'function') api.goToPage(next.pageNumber - 1);
+      context = deckwiseEditorBridge.getContext(binding);
+      await applyView(next, undefined, operation === 'manual-assessment-write');
+    } finally {
+      writingManualPage = false;
+    }
+  }
+
+  function renderPageCreation() {
+    const english = getLanguage() === 'en';
+    const menu = element('details');
+    menu.className = 'teaching-new-slide';
+    // Keep the SDK from redirecting focus to the canvas while using this menu.
+    menu.setAttribute('oo_editor_input', 'true');
+    const trigger = element('summary', english ? 'New' : '新建');
+    trigger.setAttribute('aria-label', english ? 'New slide' : '新建页面');
+    const options = element('div');
+    options.className = 'teaching-new-slide-options';
+    menu.append(trigger, options);
+    menu.addEventListener('focusout', (event) => {
+      if (!menu.contains(event.relatedTarget as Node | null)) menu.open = false;
+    });
+    menu.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || !menu.open) return;
+      event.preventDefault();
+      trigger.focus();
+      menu.open = false;
+    });
+    for (const [kind, title] of [
+      ['slide', english ? 'Blank slide' : '普通页'],
+      ['quiz', english ? 'Quiz' : '测验页（Quiz）'],
+      ['checkpoint', english ? 'Discussion' : '课堂互动页'],
+    ] as const) {
+      options.append(
+        button(
+          title,
+          () => {
+            trigger.focus();
+            menu.open = false;
+            void run(async () => {
+              await saveCurrent();
+              const target = deckwiseEditorBridge.getContext(binding);
+              if (!view || target.page !== view.pageNumber || target.readOnly || nativeSlideshow)
+                throw new Error(english ? 'The current slide changed.' : '当前页面已切换');
+              await updateManualPage('page-insert', { kind }, target);
+              if (kind !== 'slide')
+                restoreFocus = () => panel?.querySelector<HTMLElement>('[data-manual-assessment] textarea')?.focus();
+            });
+          },
+          !editable() || getReadonlyMode() || nativeSlideshow,
+        ),
+      );
+    }
+    return menu;
+  }
+
+  function renderManualAssessment(template: ManualAssessment) {
+    const english = getLanguage() === 'en';
+    const quiz = template.kind === 'quiz';
+    const checkpoint = actions.find((action) => action.id === template.id);
+    const form = element('form');
+    form.dataset.manualAssessment = '';
+    const fields = element('fieldset');
+    fields.setAttribute('oo_editor_input', 'true');
+    fields.disabled = !editable() || getReadonlyMode() || nativeSlideshow;
+    fields.append(
+      element(
+        'legend',
+        quiz ? (english ? 'Quiz question' : 'Quiz 题目') : english ? 'Discussion question' : '互动题目',
+      ),
+    );
+    if (!checkpoint) fields.append(element('p', english ? 'Question incomplete' : '题目待完善'));
+    form.append(fields);
+    const textarea = (title: string, value: string, maxLength: number, required = false, rows = 2) => {
+      const label = element('label', title);
+      const input = element('textarea');
+      Object.assign(input, { value, maxLength, required, rows });
+      label.append(input);
+      fields.append(label);
+      return input;
+    };
+    const question = textarea(english ? 'Question' : '题干', checkpoint?.question ?? '', 500, true);
+    const options = quiz
+      ? textarea(
+          english ? 'Options (2–4, one per line)' : '选项（2–4 项，每行一项）',
+          checkpoint?.response?.options.join('\n') ?? '',
+          603,
+          true,
+          4,
+        )
+      : undefined;
+    const answer = element('select');
+    if (options) {
+      const label = element('label', english ? 'Correct answer' : '正确答案');
+      answer.required = true;
+      for (const [index, choice] of ['', 'A', 'B', 'C', 'D'].entries()) {
+        const option = element('option', choice || (english ? 'Select an answer' : '选择答案'));
+        option.value = index ? String(index - 1) : '';
+        answer.append(option);
+      }
+      answer.value = String(checkpoint?.response?.answerIndices[0] ?? '');
+      label.append(answer);
+      fields.append(label);
+    }
+    const reference = textarea(
+      quiz ? (english ? 'Explanation' : '解析') : english ? 'Reference answer' : '参考答案',
+      checkpoint?.referenceAnswer?.summary ?? '',
+      4000,
+      !quiz,
+    );
+    const points = quiz
+      ? undefined
+      : textarea(
+          english ? 'Key points (one per line)' : '答题要点（每行一项）',
+          checkpoint?.referenceAnswer?.keyPoints.join('\n') ?? '',
+          8007,
+        );
+    const submit = element('button', english ? 'Save question' : '保存题目');
+    submit.type = 'submit';
+    fields.append(submit);
+    const lines = (field?: HTMLTextAreaElement) =>
+      field?.value
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean) ?? [];
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (fields.disabled || !editable()) return;
+      const args = {
+        question: question.value,
+        options: lines(options),
+        answer: answer.value === '' ? -1 : Number(answer.value),
+        reference: reference.value,
+        keyPoints: lines(points),
+      };
+      void run(async () => {
+        await saveCurrent();
+        const target = deckwiseEditorBridge.getContext(binding);
+        if (page()?.manualAssessment?.id !== template.id || target.page !== view?.pageNumber || nativeSlideshow)
+          throw new Error(english ? 'The current slide changed.' : '当前页面已切换');
+        await updateManualPage('manual-assessment-write', args, target);
+        notice(english ? 'Question saved.' : '题目已保存');
+      });
+    });
+    return form;
+  }
+
+  function renderNarrationDraft(draft: NarrationDraft) {
+    const english = getLanguage() === 'en';
+    const form = element('form');
+    form.dataset.teachingNarrationDraft = '';
+    const label = element('label', t('teachingEmptySpeech'));
+    const text = element('textarea');
+    text.value = draft.text;
+    text.required = true;
+    text.disabled = !editable() || getReadonlyMode() || nativeSlideshow;
+    label.append(text);
+    const submit = element('button', english ? 'Save narration' : '保存讲解');
+    submit.type = 'submit';
+    submit.disabled = text.disabled || !draft.text.trim();
+    const cancel = () => {
+      narrationDraft = undefined;
+      render();
+      panel?.querySelector<HTMLButtonElement>('[data-teaching-add-narration]')?.focus();
+    };
+    text.addEventListener('input', () => {
+      draft.text = text.value;
+      draft.edited = true;
+      submit.disabled = !draft.text.trim();
+    });
+    form.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        cancel();
+      } else if (
+        !draft.edited &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === 'z'
+      ) {
+        event.preventDefault();
+        if (!event.repeat) changeHistory(true);
+      }
+    });
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      if (
+        narrationDraft !== draft ||
+        view?.pageId !== draft.pageId ||
+        !editable() ||
+        getReadonlyMode() ||
+        nativeSlideshow ||
+        actions.length >= 1000 ||
+        !draft.text.trim()
+      )
+        return;
+      const id = crypto.randomUUID();
+      const index = actions.findIndex((action) => action.id === draft.afterId);
+      const next = [...actions];
+      next.splice(index + 1, 0, { id, type: 'speech', text: draft.text });
+      if (!edit(next, false)) return;
+      narrationDraft = undefined;
+      selectedActionId = id;
+      render();
+      panel?.querySelector<HTMLTextAreaElement>('[data-teaching-inspector] textarea')?.focus();
+    });
+    form.append(label, submit, button(english ? 'Cancel' : '取消', cancel));
+    return form;
+  }
+
   function render(preserveLesson?: LessonRun) {
     if (!panel) return;
     stopAudio(preserveLesson);
-    const scrollTop = panel.querySelector('.teaching-flow')?.scrollTop ?? 0;
+    const scrollTop = panel.querySelector('.teaching-content')?.scrollTop ?? 0;
     panel.replaceChildren();
     renderedEditable = editable();
     if (!actions.some((action) => action.id === selectedActionId)) selectedActionId = actions[0]?.id ?? null;
@@ -2159,7 +3023,7 @@ export function mountDeckwiseTeachingSidebar(
     header.append(
       element('strong', t('teachingFlow')),
       button(
-        '刷新',
+        getLanguage() === 'en' ? 'Refresh' : '刷新',
         () =>
           void run(async () => {
             await saveCurrent();
@@ -2167,10 +3031,10 @@ export function mountDeckwiseTeachingSidebar(
           }),
         busy || !!draftError,
       ),
-      button('停止预览', () => {
+      button(getLanguage() === 'en' ? 'Stop preview' : '停止预览', () => {
         previewRequest++;
         stopAudio();
-        notice('预览已停止');
+        notice(getLanguage() === 'en' ? 'Preview stopped.' : '预览已停止');
       }),
     );
     decorateTeachingButton(header.querySelectorAll('button')[0], 'refresh', true);
@@ -2178,7 +3042,13 @@ export function mountDeckwiseTeachingSidebar(
     panel.append(header);
     const status = element(
       'p',
-      draftError || statusText || (busy ? '正在读取…' : t('teachingStepCount', { count: actions.length })),
+      draftError ||
+        statusText ||
+        (busy
+          ? getLanguage() === 'en'
+            ? 'Loading…'
+            : '正在读取…'
+          : t('teachingStepCount', { count: actions.length })),
     );
     status.dataset.status = '';
     status.title = status.textContent ?? '';
@@ -2187,35 +3057,45 @@ export function mountDeckwiseTeachingSidebar(
     statusBar.className = 'teaching-statusbar';
     statusBar.append(status);
     panel.append(statusBar);
+    renderMediaWarnings();
     if (!view) {
-      panel.append(button('重新读取', refresh, busy));
+      panel.append(button(getLanguage() === 'en' ? 'Reload' : '重新读取', refresh, busy));
       return;
     }
+    const native = hasNativeTeaching();
+    if (native && !getReadonlyMode()) statusBar.prepend(renderPageCreation());
+    const template = page()?.manualAssessment;
     if (draftError || draftRevision || changed() || localDrafts.has(view.pageId)) {
       const recovery = element('div');
       recovery.className = 'teaching-cue-actions';
       const discard = button(t('teachingDiscardDraft'), () => void run(discardChanges), busy || !!lesson);
       discard.className = 'teaching-secondary';
-      discard.title = '删除本页未保存修改，恢复已保存内容';
+      discard.title =
+        getLanguage() === 'en'
+          ? 'Discard unsaved changes for this slide and restore saved teaching'
+          : '删除本页未保存修改，恢复已保存内容';
       recovery.append(discard);
       panel.append(recovery);
     }
     const previewControls = element('nav');
-    previewControls.setAttribute('aria-label', '本页教学播放');
+    previewControls.setAttribute(
+      'aria-label',
+      getLanguage() === 'en' ? 'Teaching playback for this slide' : '本页教学播放',
+    );
     previewControls.className = 'teaching-toolbar';
     for (const [label, command, action] of [
-      ['画布预览', 'play', () => playTimeline()],
-      ['幻灯片放映', 'show', () => playTimeline(true)],
+      [getLanguage() === 'en' ? 'Canvas preview' : '画布预览', 'play', () => playTimeline()],
+      [getLanguage() === 'en' ? 'Slide show' : '幻灯片放映', 'show', () => playTimeline(true)],
       [
-        '放映整课教学',
+        getLanguage() === 'en' ? 'Play full lesson' : '放映整课教学',
         'lesson',
         () => {
           void playLesson();
         },
       ],
-      ['暂停播放', 'pause', () => timeline?.pause()],
-      ['继续播放', 'resume', () => timeline?.resume()],
-      ['教师继续', 'teacher', () => timeline?.continueTeacher()],
+      [getLanguage() === 'en' ? 'Pause playback' : '暂停播放', 'pause', () => timeline?.pause()],
+      [getLanguage() === 'en' ? 'Resume playback' : '继续播放', 'resume', () => timeline?.resume()],
+      [getLanguage() === 'en' ? 'Teacher continues' : '教师继续', 'teacher', () => timeline?.continueTeacher()],
     ] as const) {
       const control = button(label, action);
       control.dataset.previewCommand = command;
@@ -2253,7 +3133,16 @@ export function mountDeckwiseTeachingSidebar(
     header.append(history);
     statusBar.append(previewControls);
     renderControls();
-    if (page()?.locked) panel.append(element('p', '本页已锁定，教学内容只读。'));
+    if (page()?.locked)
+      panel.append(
+        element(
+          'p',
+          getLanguage() === 'en' ? 'This slide is locked. Teaching is read-only.' : '本页已锁定，教学内容只读。',
+        ),
+      );
+    const content = element('div');
+    content.className = 'teaching-content';
+    if (template) content.append(renderManualAssessment(template));
     const flow = element('div');
     flow.className = 'teaching-flow';
     flow.setAttribute('role', 'list');
@@ -2263,10 +3152,10 @@ export function mountDeckwiseTeachingSidebar(
     inspector.dataset.teachingInspector = '';
     if (view?.teaching) {
       const kinds: Record<string, string> = {
-        slide: '教学讲解',
-        quiz: '提问练习',
-        interactive: '课堂互动',
-        pbl: '项目活动',
+        slide: getLanguage() === 'en' ? 'Teaching narration' : '教学讲解',
+        quiz: getLanguage() === 'en' ? 'Question practice' : '提问练习',
+        interactive: getLanguage() === 'en' ? 'Classroom interaction' : '课堂互动',
+        pbl: getLanguage() === 'en' ? 'Project activity' : '项目活动',
       };
       const info = element('details');
       info.className = 'teaching-page-info';
@@ -2282,28 +3171,41 @@ export function mountDeckwiseTeachingSidebar(
       );
       statusBar.append(info);
     }
-    panel.append(flow);
-    if (!actions.length) panel.append(element('p', '本页还没有讲解，可添加讲解或在主 Chat 中生成。'));
+    content.append(flow);
+    panel.append(content);
+    if (!actions.length && !template)
+      panel.append(
+        element(
+          'p',
+          getLanguage() === 'en'
+            ? 'This slide has no narration yet. Add narration here or generate it in the main chat.'
+            : '本页还没有讲解，可添加讲解或在主 Chat 中生成。',
+        ),
+      );
     actions.forEach((action, index) => {
       const card = action.type === 'speech' ? speechCard(action, index) : element('article');
       if (action.type !== 'speech')
         card.append(
           element(
             'strong',
-            `${index + 1} · ${action.type === 'interaction_checkpoint' ? (action.checkpointKind === 'chapter_summary' ? '课堂提问' : '暂停，等待教师继续') : action.type === 'audio_clip' ? '音乐 / 音频' : action.type === 'video_clip' ? '视频' : action.type === 'music_slot' ? '音乐 · 尚待生成' : action.type === 'delay' ? '停顿' : action.type === 'native_animation' ? `PPT 动画 · 第 ${action.stepIndex + 1} 步` : action.type}`,
+            `${index + 1} · ${action.type === 'interaction_checkpoint' ? (action.checkpointKind === 'chapter_summary' ? (getLanguage() === 'en' ? 'Classroom question' : '课堂提问') : getLanguage() === 'en' ? 'Pause and wait for the teacher' : '暂停，等待教师继续') : action.type === 'audio_clip' ? (getLanguage() === 'en' ? 'Music / audio' : '音乐 / 音频') : action.type === 'video_clip' ? (getLanguage() === 'en' ? 'Video' : '视频') : action.type === 'music_slot' ? (getLanguage() === 'en' ? 'Music · Pending generation' : '音乐 · 尚待生成') : action.type === 'delay' ? (getLanguage() === 'en' ? 'Pause' : '停顿') : action.type === 'native_animation' ? (getLanguage() === 'en' ? `PPT animation · Step ${action.stepIndex + 1}` : `PPT 动画 · 第 ${action.stepIndex + 1} 步`) : action.type}`,
           ),
         );
-      if (action.type === 'interaction_checkpoint' && action.checkpointKind === 'chapter_summary') {
+      if (
+        action.id !== template?.id &&
+        action.type === 'interaction_checkpoint' &&
+        action.checkpointKind === 'chapter_summary'
+      ) {
         for (const [labelText, value, apply] of [
           [
-            '问题',
+            getLanguage() === 'en' ? 'Question' : '问题',
             action.question,
             (value: string, next: Action) => {
               next.question = value;
             },
           ],
           [
-            '参考答案',
+            getLanguage() === 'en' ? 'Reference answer' : '参考答案',
             action.referenceAnswer.summary,
             (value: string, next: Action) => {
               next.referenceAnswer.summary = value;
@@ -2311,7 +3213,7 @@ export function mountDeckwiseTeachingSidebar(
             },
           ],
           [
-            '答案要点（每行一项）',
+            getLanguage() === 'en' ? 'Answer points (one per line)' : '答案要点（每行一项）',
             action.referenceAnswer.keyPoints.join('\n'),
             (value: string, next: Action) => {
               next.referenceAnswer.keyPoints = value
@@ -2328,7 +3230,10 @@ export function mountDeckwiseTeachingSidebar(
           field.setAttribute('aria-label', labelText);
           field.addEventListener('change', () => {
             if (!field.value.trim()) {
-              notice('提问和参考答案不能为空', true);
+              notice(
+                getLanguage() === 'en' ? 'Enter a question and a reference answer.' : '提问和参考答案不能为空',
+                true,
+              );
               return;
             }
             const next = structuredClone(actions);
@@ -2339,7 +3244,11 @@ export function mountDeckwiseTeachingSidebar(
           card.append(label);
         }
       }
-      if (action.type === 'interaction_checkpoint' && action.checkpointKind === 'chapter_summary') {
+      if (
+        action.id !== template?.id &&
+        action.type === 'interaction_checkpoint' &&
+        action.checkpointKind === 'chapter_summary'
+      ) {
         const response = action.response ?? { kind: 'short_answer', options: [], answerIndices: [] };
         const pageId = view?.pageId;
         const saveResponse = async (nextResponse: typeof response) => {
@@ -2351,20 +3260,25 @@ export function mountDeckwiseTeachingSidebar(
             next[index].response = nextResponse;
             edit(next);
           } catch {
-            notice('题型设置无效：请填写 2–8 个不同选项和有效答案序号；判断题须有两个选项。', true);
+            notice(
+              getLanguage() === 'en'
+                ? 'Enter 2–8 distinct options and valid answer numbers. True/false questions must have exactly two options.'
+                : '题型设置无效：请填写 2–8 个不同选项和有效答案序号；判断题须有两个选项。',
+              true,
+            );
           }
         };
-        const label = element('label', '题型');
+        const label = element('label', getLanguage() === 'en' ? 'Question type' : '题型');
         const kind = element('select');
-        kind.setAttribute('aria-label', '题型');
+        kind.setAttribute('aria-label', getLanguage() === 'en' ? 'Question type' : '题型');
         for (const [value, text] of [
-          ['single', '单选'],
-          ['multiple', '多选'],
-          ['judge', '判断'],
-          ['short_answer', '简答'],
-          ['discussion', '讨论'],
-          ['practice', '活动练习'],
-          ['pbl', '项目活动'],
+          ['single', getLanguage() === 'en' ? 'Single choice' : '单选'],
+          ['multiple', getLanguage() === 'en' ? 'Multiple choice' : '多选'],
+          ['judge', getLanguage() === 'en' ? 'True/false' : '判断'],
+          ['short_answer', getLanguage() === 'en' ? 'Short answer' : '简答'],
+          ['discussion', getLanguage() === 'en' ? 'Discussion' : '讨论'],
+          ['practice', getLanguage() === 'en' ? 'Practice activity' : '活动练习'],
+          ['pbl', getLanguage() === 'en' ? 'Project activity' : '项目活动'],
         ])
           kind.append(new Option(text, value));
         kind.value = response.kind;
@@ -2374,18 +3288,18 @@ export function mountDeckwiseTeachingSidebar(
           const options = !closed
             ? []
             : kind.value === 'judge'
-              ? ['正确', '错误']
+              ? [getLanguage() === 'en' ? 'True' : '正确', getLanguage() === 'en' ? 'False' : '错误']
               : response.options.length >= 2
                 ? response.options
-                : ['选项一', '选项二'];
+                : [getLanguage() === 'en' ? 'Option one' : '选项一', getLanguage() === 'en' ? 'Option two' : '选项二'];
           void saveResponse({ kind: kind.value, options, answerIndices: closed ? [0] : [] });
         });
         label.append(kind);
         card.append(label);
         if (response.options.length) {
-          const optionsLabel = element('label', '选项（每行一项）'),
+          const optionsLabel = element('label', getLanguage() === 'en' ? 'Options (one per line)' : '选项（每行一项）'),
             options = element('textarea');
-          options.setAttribute('aria-label', '选项（每行一项）');
+          options.setAttribute('aria-label', getLanguage() === 'en' ? 'Options (one per line)' : '选项（每行一项）');
           options.value = response.options.join('\n');
           options.disabled = !editable();
           options.addEventListener(
@@ -2401,9 +3315,14 @@ export function mountDeckwiseTeachingSidebar(
           );
           optionsLabel.append(options);
           card.append(optionsLabel);
-          const answerLabel = element('label', '正确答案序号（从 1 开始，多选用逗号分隔）'),
+          const answerLabel = element(
+              'label',
+              getLanguage() === 'en'
+                ? 'Correct answer numbers (starting at 1, separated by commas)'
+                : '正确答案序号（从 1 开始，多选用逗号分隔）',
+            ),
             answer = element('input');
-          answer.setAttribute('aria-label', '正确答案序号');
+          answer.setAttribute('aria-label', getLanguage() === 'en' ? 'Correct answer numbers' : '正确答案序号');
           answer.value = response.answerIndices.map((i: number) => i + 1).join(',');
           answer.disabled = !editable();
           answer.addEventListener(
@@ -2436,10 +3355,18 @@ export function mountDeckwiseTeachingSidebar(
       if (action.type === 'interaction_checkpoint' && action.checkpointKind !== 'chapter_summary')
         card.append(element('p', t('teachingTeacherPauseHint')));
       if (action.type === 'music_slot') {
-        card.append(element('p', action.title), element('p', '此位置的音乐尚未生成，请在主 Chat 中继续完成音乐任务。'));
+        card.append(
+          element('p', action.title),
+          element(
+            'p',
+            getLanguage() === 'en'
+              ? 'Music has not been generated for this slot. Continue the music task in the main chat.'
+              : '此位置的音乐尚未生成，请在主 Chat 中继续完成音乐任务。',
+          ),
+        );
       }
       if (action.type === 'delay') {
-        const label = element('label', '停顿时长（毫秒）');
+        const label = element('label', getLanguage() === 'en' ? 'Pause duration (ms)' : '停顿时长（毫秒）');
         const duration = element('input');
         duration.type = 'number';
         duration.min = '0';
@@ -2451,7 +3378,12 @@ export function mountDeckwiseTeachingSidebar(
           const ms = duration.valueAsNumber;
           if (!Number.isInteger(ms) || ms < 0 || ms > 30000) {
             duration.value = String(action.durationMs);
-            notice('停顿时长须为 0–30000 毫秒的整数', true);
+            notice(
+              getLanguage() === 'en'
+                ? 'Enter a whole number between 0 and 30,000 milliseconds.'
+                : '停顿时长须为 0–30000 毫秒的整数',
+              true,
+            );
             return;
           }
           edit(actions.map((entry, i) => (i === index ? { ...entry, durationMs: ms } : entry)));
@@ -2468,23 +3400,23 @@ export function mountDeckwiseTeachingSidebar(
       controls.className = 'teaching-node-controls';
       controls.append(
         button(
-          '上移',
+          getLanguage() === 'en' ? 'Move up' : '上移',
           () => {
             moveAction(action.id, index - 1);
           },
           !editable() || index === 0,
         ),
         button(
-          '下移',
+          getLanguage() === 'en' ? 'Move down' : '下移',
           () => {
             moveAction(action.id, index + 1);
           },
           !editable() || index === actions.length - 1,
         ),
         button(
-          '删除',
+          getLanguage() === 'en' ? 'Delete' : '删除',
           () => edit(actions.filter((_, i) => i !== index)),
-          !editable() || action.type === 'native_animation',
+          !editable() || action.type === 'native_animation' || action.id === template?.id,
         ),
       );
       for (const [i, control] of [...controls.querySelectorAll('button')].entries())
@@ -2582,38 +3514,58 @@ export function mountDeckwiseTeachingSidebar(
       }
     });
     const footer = element('footer');
-    footer.append(
-      button(
-        t('teachingAddAfter'),
-        () => {
-          const index = actions.findIndex((action) => action.id === selectedActionId);
-          const next = [...actions];
-          const id = crypto.randomUUID();
-          next.splice(index + 1, 0, { id, type: 'speech', text: '' });
-          selectedActionId = id;
-          edit(next);
-          panel?.querySelector<HTMLTextAreaElement>('[data-teaching-inspector] textarea')?.focus();
-        },
-        !editable() || actions.length >= 1000,
-      ),
+    const addSpeech = button(
+      t('teachingAddAfter'),
+      () => {
+        if (!editable()) return;
+        if (native) {
+          if (getReadonlyMode() || nativeSlideshow) return;
+          narrationDraft ??= { pageId: view!.pageId, afterId: selectedActionId, text: '', edited: false };
+          render();
+          panel?.querySelector<HTMLTextAreaElement>('[data-teaching-narration-draft] textarea')?.focus();
+          return;
+        }
+        const index = actions.findIndex((action) => action.id === selectedActionId);
+        const next = [...actions];
+        const id = crypto.randomUUID();
+        next.splice(index + 1, 0, { id, type: 'speech', text: '' });
+        selectedActionId = id;
+        edit(next);
+        panel?.querySelector<HTMLTextAreaElement>('[data-teaching-inspector] textarea')?.focus();
+      },
+      !editable() || actions.length >= 1000 || (native && (getReadonlyMode() || nativeSlideshow)),
     );
-    const addSpeech = footer.querySelector('button')!;
+    addSpeech.dataset.teachingAddNarration = '';
     decorateTeachingButton(addSpeech, 'plus');
     addSpeech.querySelector('span')!.textContent = t('teachingAddSpeech');
+    footer.append(addSpeech);
+    if (native && narrationDraft?.pageId === view.pageId) footer.append(renderNarrationDraft(narrationDraft));
     footer.append(renderMediaLibrary());
     const advanced = element('details');
     advanced.append(element('summary', t('teachingEditAnimation')));
     advanced.append(
       button(
-        '绑定本页 PPT 动画',
+        getLanguage() === 'en' ? 'Link PPT animations on this slide' : '绑定本页 PPT 动画',
         () => {
           try {
             const source = view?.project.source?.sha256;
             if (!source || deckwisePageLineage.context()?.sourceSha256 !== source)
-              throw new Error('请先保存并重新打开 PPT，再绑定当前页动画');
+              throw new Error(
+                getLanguage() === 'en'
+                  ? 'Save and reopen the PPT before linking animations for this slide.'
+                  : '请先保存并重新打开 PPT，再绑定当前页动画',
+              );
             const { effects } = inspectTeachingAnimations(view!.pageNumber);
-            if (!effects.length) throw new Error('本页没有可绑定的 PPT 动画，请先用原生动画功能添加并保存');
-            if (actions.length + effects.length > 1000) throw new Error('本页教学节点超过数量限制');
+            if (!effects.length)
+              throw new Error(
+                getLanguage() === 'en'
+                  ? 'This slide has no animations to link. Add them on the Animations tab and save first.'
+                  : '本页没有可绑定的 PPT 动画，请先用原生动画功能添加并保存',
+              );
+            if (actions.length + effects.length > 1000)
+              throw new Error(
+                getLanguage() === 'en' ? 'This slide has reached the teaching step limit.' : '本页教学节点超过数量限制',
+              );
             edit([
               ...actions,
               ...effects.map((_, stepIndex) => ({
@@ -2624,7 +3576,11 @@ export function mountDeckwiseTeachingSidebar(
                 stepIndex,
               })),
             ]);
-            notice('已添加本页全部 PPT 动画步骤，可上下移动节点，将讲解或媒体排列到动画之间。');
+            notice(
+              getLanguage() === 'en'
+                ? 'All PPT animation steps for this slide were added. Move steps up or down to place narration or media between animations.'
+                : '已添加本页全部 PPT 动画步骤，可上下移动节点，将讲解或媒体排列到动画之间。',
+            );
           } catch (error) {
             notice(String(error), true);
           }
@@ -2634,16 +3590,25 @@ export function mountDeckwiseTeachingSidebar(
     );
     if (actions.some((action) => action.type === 'native_animation'))
       advanced.append(
-        button('移除动画绑定', () => edit(actions.filter((action) => action.type !== 'native_animation')), !editable()),
+        button(
+          getLanguage() === 'en' ? 'Remove animation links' : '移除动画绑定',
+          () => edit(actions.filter((action) => action.type !== 'native_animation')),
+          !editable(),
+        ),
       );
     footer.append(advanced);
-    const saveButton = button('保存本页教学', save, !editable() || !changed());
+    const saveButton = button(
+      getLanguage() === 'en' ? 'Save teaching for this slide' : '保存本页教学',
+      save,
+      !editable() || !changed(),
+    );
     saveButton.dataset.save = '';
     decorateTeachingButton(saveButton, 'save', true);
     history.append(saveButton);
     panel.append(footer);
-    flow.scrollTop = scrollTop;
-    flow.querySelector<HTMLElement>('[data-selected]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    content.scrollTop = scrollTop;
+    if (!template || selectedActionId !== template.id)
+      flow.querySelector<HTMLElement>('[data-selected]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
 
   function showPanel(next: 'teaching' | 'images' | null) {
@@ -2675,12 +3640,12 @@ export function mountDeckwiseTeachingSidebar(
   }
   const sidebar = createSidebarEntry(
     () => setOpen(!open),
-    () => '教学时间轴',
+    () => (getLanguage() === 'en' ? 'Teaching timeline' : '教学时间轴'),
   );
   const imageSidebar = editorImages
     ? createSidebarEntry(
         () => showPanel(imagesOpen ? null : 'images'),
-        () => 'AI 图片工具',
+        () => (getLanguage() === 'en' ? 'AI image tools' : 'AI 图片工具'),
         () => !getReadonlyMode(),
         '<path d="M16 3h5v5m-2 3v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h7m5 3 4-4M3 15l4-4 6 6 2-2 4 4"/><circle cx="9" cy="8" r="1"/>',
       )
@@ -2730,7 +3695,7 @@ export function mountDeckwiseTeachingSidebar(
       doc.head.append(style);
       panel = element('aside');
       panel.className = 'deckwise-teaching-sidebar';
-      panel.setAttribute('aria-label', '教学时间轴');
+      panel.setAttribute('aria-label', getLanguage() === 'en' ? 'Teaching timeline' : '教学时间轴');
       panel.hidden = !open;
       // Keep native canvas shortcuts from consuming typing, selection and media controls.
       container.append(panel);
@@ -2740,6 +3705,8 @@ export function mountDeckwiseTeachingSidebar(
           surface?.addEventListener(type, (event) => event.stopPropagation());
       const nativeClick = (event: Event) => {
         const target = event.target as Element;
+        const menu = panel?.querySelector<HTMLDetailsElement>('.teaching-new-slide[open]');
+        if (menu && !menu.contains(target)) menu.open = false;
         if (target.closest('#right-menu .tool-menu-btns button:not(.agent-sidebar-entry)')) {
           if (open || imagesOpen) showPanel(null);
         }
@@ -2751,8 +3718,18 @@ export function mountDeckwiseTeachingSidebar(
         nativeSlideshow = isSlideShow();
         if (startingSlideshow || teachingSlideshow) return;
         stopAudio();
-        if (nativeSlideshow) notice('原生放映已开始，教学预览已停止；原生放映暂不自动播放教学时间轴。');
-        else notice('已退出原生放映，可重新预览本页教学');
+        if (nativeSlideshow)
+          notice(
+            getLanguage() === 'en'
+              ? 'Native slideshow started and stopped the teaching preview. The native slideshow does not play the teaching timeline automatically.'
+              : '原生放映已开始，教学预览已停止；原生放映暂不自动播放教学时间轴。',
+          );
+        else
+          notice(
+            getLanguage() === 'en'
+              ? 'Native slideshow exited. You can preview teaching for this slide again.'
+              : '已退出原生放映，可重新预览本页教学',
+          );
       };
       const slideshowEvents = ['asc_onStartDemonstration', 'asc_onDemonstrationSlideChanged', 'asc_onEndDemonstration'];
       if (api?.asc_registerCallback && api.asc_unregisterCallback)
@@ -2780,27 +3757,34 @@ export function mountDeckwiseTeachingSidebar(
         return;
       }
       try {
-        if (lesson?.navigating || projectingMotions) return;
+        if (lesson?.navigating || lesson?.continuous || projectingMotions || writingManualPage) return;
         if (hasUnsavedChanges() && !hasNativeTeaching()) {
-          notice('PPT 正在自动保存，完成后将同步教学时间轴。');
+          notice(
+            getLanguage() === 'en'
+              ? 'Autosaving the PPT. The teaching timeline will sync after the save.'
+              : 'PPT 正在自动保存，完成后将同步教学时间轴。',
+          );
           return;
         }
         const next = deckwiseEditorBridge.getContext(binding);
-        const native = hasNativeTeaching() ? readNativeTeaching() : undefined;
-        if (native && view && next.page === view.pageNumber && native.revision === view.project.teachingRevision) {
+        const native = readNativeTeaching();
+        if (native) {
+          if (
+            !view ||
+            native.pages[(next.page ?? 1) - 1]?.pageId !== view.pageId ||
+            native.revision !== view.project.teachingRevision ||
+            !samePageOrder(native.pages)
+          ) {
+            void load(next);
+            return;
+          }
           context = next;
           view.teachingObjects = nativeTeachingObjects(next.page ?? 1).map(
             ({ nativeShape: _nativeShape, ...object }) => ({ ...object, aliases: [] }),
           );
           return;
         }
-        if (
-          !context ||
-          next.page !== context.page ||
-          next.editGeneration !== context.editGeneration ||
-          (native && native.revision !== view?.project.teachingRevision)
-        )
-          void load(next);
+        if (!context || next.page !== context.page || next.editGeneration !== context.editGeneration) void load(next);
       } catch {
         /* The next SDK context event retries after initialization. */
       }

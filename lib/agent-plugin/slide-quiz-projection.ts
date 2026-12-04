@@ -2,10 +2,25 @@ import { requireEditorContext, getEditorContext } from './editor-bridge';
 import { preloadSlidePng, validateSlidePng } from './slide-image-png';
 import { readSlideShapeText } from './slide-text-read';
 import { getReadonlyMode } from '../onlyoffice/readonly';
+import { assessmentTextStyle } from '../deckwise-manual-assessment';
 
-type Projection = { page: number; previous: any; next: any; assets: Record<string, Uint8Array> };
+type Projection = {
+  page: number;
+  previous: any;
+  next: any;
+  assets: Record<string, Uint8Array>;
+  questionObjectName?: string;
+  onReplace?: (previous: any, next: any) => void;
+};
 /** Prepare images before opening the native teaching transaction. */
-export async function prepareQuizProjection({ page, previous, next, assets }: Projection) {
+export async function prepareQuizProjection({
+  page,
+  previous,
+  next,
+  assets,
+  questionObjectName,
+  onReplace,
+}: Projection) {
   const native = requireEditorContext() as any,
     { api, presentationBuilder: builder, AscCommon: common } = native;
   const logic = api.WordControl?.m_oLogicDocument,
@@ -57,7 +72,10 @@ export async function prepareQuizProjection({ page, previous, next, assets }: Pr
     (s) =>
       s.getObjectName().endsWith('_q0_question') && anchorText(readSlideShapeText(s)) === anchorText(anchor?.content),
   );
-  const prefix = anchors.length === 1 ? anchors[0].getObjectName().replace(/_q0_question$/, '') : previous.slideId;
+  if (questionObjectName && (!questionObjectName.endsWith('_q0_question') || !byName.has(questionObjectName)))
+    throw new Error('Quiz question binding changed');
+  const anchorName = questionObjectName ?? (anchors.length === 1 ? anchors[0].getObjectName() : undefined);
+  const prefix = anchorName?.replace(/_q0_question$/, '') ?? previous.slideId;
   const actualName = (id: string) => prefix + id.slice(previous.slideId.length);
   for (const element of previous.elements)
     if (!byName.has(actualName(element.id))) throw new Error('Quiz object binding changed; refresh before saving');
@@ -162,14 +180,15 @@ export async function prepareQuizProjection({ page, previous, next, assets }: Pr
               const paragraph = i ? builder.CreateParagraph() : content.GetElement(0);
               paragraph.AddText(line);
               paragraph.SetFontSize(element.style.fontSizePt * 2);
-              paragraph.SetBold(element.style.fontWeight >= 600);
+              const style = assessmentTextStyle(line, element.style.fontFace, element.style.fontWeight >= 600);
+              paragraph.SetBold(style.bold);
               paragraph.SetColor(
                 ...element.style.color
                   .slice(1)
                   .match(/../g)
                   .map((v: string) => parseInt(v, 16)),
               );
-              paragraph.SetFontFamily(element.style.fontFace);
+              paragraph.SetFontFamily(style.fontFace);
               if (i) content.Push(paragraph);
             });
           }
@@ -177,7 +196,9 @@ export async function prepareQuizProjection({ page, previous, next, assets }: Pr
           slide.removeFromSpTreeByPos(slide.cSld.spTree.indexOf(drawing));
         }
         drawing.setParent(slide);
-        drawing.setName(actualName(element.id));
+        const name = actualName(element.id);
+        drawing.setName(name);
+        if (byName.has(name)) onReplace?.(byName.get(name), drawing);
         created.set(element.id, drawing);
       }
       for (let i = originals.length - 1; i >= 0; i--)

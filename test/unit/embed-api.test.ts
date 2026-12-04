@@ -513,6 +513,49 @@ describe('embed-api', () => {
     });
   });
 
+  it('preserves the mounted metadata when an embedded file fails before replacement', async () => {
+    const store = await import('@ranuts/shared/store');
+    store.setDocmentObj({ fileName: 'Original.docx', file: new File(['original'], 'Original.docx') });
+    const original = store.getDocmentObj();
+    window.history.replaceState(null, '', '/editor?embed=1');
+    const { initEmbedApi } = await import('../../lib/embed-api');
+    initEmbedApi();
+    mockHandleDocumentOperation.mockRejectedValueOnce(new DOMException('Unreadable file', 'NotReadableError'));
+    await dispatchMessage({
+      id: 'failed-metadata',
+      type: 'document:open-file',
+      payload: { file: new File(['bad'], 'Bad.xlsx') },
+    });
+    expectMessagePosted(postMessageSpy, 'document:error', 'failed-metadata');
+    expect(store.getDocmentObj()).toBe(original);
+  });
+
+  it('publishes embedded metadata after a successful mount', async () => {
+    const store = await import('@ranuts/shared/store');
+    store.setDocmentObj({ fileName: 'Original.docx', file: new File(['original'], 'Original.docx') });
+    const original = store.getDocmentObj();
+    window.history.replaceState(null, '', '/editor?embed=1');
+    const { initEmbedApi } = await import('../../lib/embed-api');
+    initEmbedApi();
+    let finish!: () => void;
+    mockHandleDocumentOperation.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const file = new File(['replacement'], 'Replacement.xlsx');
+    await dispatchMessage({ id: 'pending-metadata', type: 'document:open-file', payload: { file } });
+    try {
+      expect(store.getDocmentObj()).toBe(original);
+    } finally {
+      finish();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expectMessagePosted(postMessageSpy, 'document:opened', 'pending-metadata');
+    expect(store.getDocmentObj()).toEqual({ fileName: 'Replacement.xlsx', file });
+  });
+
   describe('detectEmbedMode via URL params', () => {
     it.each([
       ['?embed=', true],
@@ -539,17 +582,21 @@ describe('embed-api', () => {
       expect(document.body.classList.contains('embed-mode')).toBe(true);
     });
 
-    it('posts document:ready when the load event fires', async () => {
+    it.each(['loading', 'complete'] as const)('announces ready once when initialized at %s', async (state) => {
       window.history.pushState({}, '', '/?embed=1');
       const { initEmbedApi } = await import('../../lib/embed-api');
-      initEmbedApi();
-
-      window.dispatchEvent(new Event('load'));
-
-      expect(postMessageSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'document:ready' }),
-        expect.any(String),
-      );
+      const readyState = vi.spyOn(document, 'readyState', 'get').mockReturnValue(state);
+      try {
+        initEmbedApi();
+        expect(postMessageSpy).toHaveBeenCalledTimes(state === 'complete' ? 1 : 0);
+        window.dispatchEvent(new Event('load'));
+        expect(postMessageSpy).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ type: 'document:ready' }),
+          expect.any(String),
+        );
+      } finally {
+        readyState.mockRestore();
+      }
     });
 
     it('forwards the OnlyOffice save button to the DeckWise host', async () => {
@@ -1120,10 +1167,33 @@ describe('embed-api', () => {
       expect(guard.hasUnsavedChanges()).toBe(false);
     });
 
+    it('acknowledges a failed save before export and allows the host to retry', async () => {
+      const { guard } = await setup();
+      await dispatchMessage({
+        type: 'document:save',
+        id: 'rejected-before-export',
+        payload: { requireHostCommit: true, targetExt: 'XLSX' },
+      });
+      expectMessagePosted(postMessageSpy, 'document:error', 'rejected-before-export');
+      expect(mockRequestSaveDocument).not.toHaveBeenCalled();
+      await ack('rejected-before-export', false);
+      expectMessagePosted(postMessageSpy, 'document:save-committed', 'rejected-before-export', {
+        success: false,
+        dirty: true,
+      });
+      expect(guard.hasUnsavedChanges()).toBe(true);
+      await save('retry');
+      expectMessagePosted(postMessageSpy, 'document:saved', 'retry');
+      await ack('retry', true);
+      expect(guard.hasUnsavedChanges()).toBe(false);
+    });
+
     it('requires reopening after uncertain export failure so a late SDK stream cannot satisfy a retry', async () => {
       const { guard } = await setup();
       mockRequestSaveDocument.mockRejectedValueOnce(new Error('Export timed out'));
       await save('timeout');
+      await ack('timeout', false);
+      expect(postedPayloads(postMessageSpy, 'document:save-committed', 'timeout')).toEqual([]);
       await save('unsafe-retry');
       expect(mockRequestSaveDocument).toHaveBeenCalledOnce();
       expect(guard.hasUnsavedChanges()).toBe(true);

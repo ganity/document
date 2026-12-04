@@ -187,19 +187,17 @@ async function openFile(file: File, readonly = false, lineageBinding?: unknown):
   const onContentReady =
     lineageBinding !== undefined ? await deckwisePageLineage.begin(lineageBinding, file) : undefined;
   opening.assertCurrent();
-  setDocmentObj({
-    fileName: file.name,
-    file,
-  });
   await handleDocumentOperation({
     fileName: file.name,
     file,
     isNew: false,
     readonly,
+    signal: opening.signal,
     isCurrent: opening.isCurrent,
     ...(onContentReady ? { onContentReady } : {}),
   });
   if (!commitDocumentOpen(opening.id)) throw new DOMException('Document open superseded', 'AbortError');
+  setDocmentObj({ fileName: file.name, file });
   clearDocumentSession();
   await clearActiveSource();
   if (!isMountedDocumentOpen(opening.id)) throw new DOMException('Document open superseded', 'AbortError');
@@ -261,7 +259,7 @@ async function handleCommand(message: EmbedMessage): Promise<void> {
         const nativeContext = deckwiseEditorBridge.getContext(payload.binding);
         if (
           payload.operation === 'route' &&
-          ['write', 'assessment-insert'].includes(payload.routeOperation) &&
+          ['write', 'assessment-insert', 'page-insert', 'manual-assessment-write'].includes(payload.routeOperation) &&
           payload.args?.expectedEditGeneration !== undefined &&
           (!Number.isSafeInteger(payload.args.expectedEditGeneration) ||
             payload.args.expectedEditGeneration !== nativeContext.editGeneration)
@@ -519,7 +517,13 @@ async function handleCommand(message: EmbedMessage): Promise<void> {
       }
 
       case 'document:commit-save': {
-        if (!pendingHostSave || pendingHostSave.id !== message.id || !pendingHostSave.exported) break;
+        if (!pendingHostSave) {
+          // A rejected preflight has no export to settle, so acknowledge the Host's abort.
+          if (payload.success === false && !saveOutcomeUncertain && !hasPendingEmbeddedSaveRequest())
+            reply('document:save-committed', { dirty: hasUnsavedChanges(), success: false }, message.id);
+          break;
+        }
+        if (pendingHostSave.id !== message.id || !pendingHostSave.exported) break;
         if (typeof payload.success !== 'boolean') throw new Error('Invalid save acknowledgement');
         const pending = pendingHostSave;
         pendingHostSave = null;
@@ -569,9 +573,9 @@ export function initEmbedApi(): void {
   window.addEventListener('message', (event) => {
     void handleMessage(event);
   });
-  window.addEventListener('load', () => {
-    postToParent('document:ready');
-  });
+  const notifyReady = () => postToParent('document:ready');
+  if (document.readyState === 'complete') notifyReady();
+  else window.addEventListener('load', notifyReady, { once: true });
 }
 
 /** One document host per page; the desktop transport never accepts window messages. */
