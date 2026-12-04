@@ -7,7 +7,7 @@ import { sequenceSpeechFocus } from './deckwise-speech-focus-timeline';
 import { prepareNativeTeachingMotions, type SpeechMotionOwners } from './deckwise-native-teaching-motions';
 import { getReadonlyMode } from './onlyoffice/readonly';
 import { markDocumentDirty } from './unsaved-guard';
-import type { ManualAssessment } from './deckwise-manual-assessment';
+import { manualAssessmentCheckpoint, type ManualAssessment } from './deckwise-manual-assessment';
 
 export const NATIVE_MEDIA_NAMESPACE = 'urn:deckwise:native-teaching-media:1';
 export const NATIVE_TEACHING_NAMESPACE = 'urn:deckwise:native-teaching:1';
@@ -213,7 +213,7 @@ export function replaceNativeTeachingPage(
     JSON.stringify(actions.find((a) => a.id === questionId)) !==
       JSON.stringify(page.actions.find((a) => a.id === questionId))
   )
-    throw new Error('Edit this question using the template form');
+    throw new Error('Edit this question in the assessment editor');
   for (const action of actions) {
     const previous = page.actions.find((a) => a.id === action.id);
     if (action.type === 'speech' && previous?.text !== action.text) {
@@ -561,6 +561,22 @@ export function replaceNativeAssessments(input: {
     if (!input.changedPageIds.includes(scene.id)) return;
     if (page.locked) throw new Error('Teaching page locked');
     if (scene.title !== undefined && typeof scene.title !== 'string') throw new Error('Invalid assessment title');
+    const template = page.manualAssessment;
+    if (
+      template &&
+      (template.kind === 'quiz'
+        ? scene.content.type !== 'quiz' || scene.content.questions[0]?.id !== template.id
+        : scene.content.type !== 'slide' ||
+          !scene.actions?.some(
+            (action) =>
+              action.id === template.id &&
+              action.type === 'interaction_checkpoint' &&
+              action.checkpointKind === 'chapter_summary',
+          ))
+    )
+      throw new Error('Native question identity changed');
+    if (template && !page.actions.some((action) => action.id === template.id))
+      page.actions.push(manualAssessmentCheckpoint(page.pageId, template));
     for (const speech of scene.actions ?? [])
       if (speech.type === 'speech') {
         if (typeof speech.text !== 'string' || speech.text.length > 32000 || !speech.id)
@@ -577,7 +593,11 @@ export function replaceNativeAssessments(input: {
 
     if (scene.content.type !== 'quiz') {
       for (const action of scene.actions ?? [])
-        if (action.type === 'interaction_checkpoint' && action.checkpointKind === 'chapter_summary') {
+        if (
+          action.type === 'interaction_checkpoint' &&
+          action.checkpointKind === 'chapter_summary' &&
+          (!template || action.id === template.id)
+        ) {
           const old = page.actions.find((a) => a.id === action.id && a.type === action.type);
           if (!old) throw new Error('Native checkpoint identity changed');
           const reference = action.referenceAnswer as { summary: string; keyPoints: string[]; label?: string };
@@ -595,10 +615,13 @@ export function replaceNativeAssessments(input: {
     }
     if (scene.content.questions.length !== 1) throw new Error('Native assessment requires one question per page');
     const q = scene.content.questions[0];
-    if (!page.actions.some((a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary'))
-      throw new Error('Native question missing');
+    const isQuestion = (a: Action) =>
+      a.type === 'interaction_checkpoint' &&
+      a.checkpointKind === 'chapter_summary' &&
+      (!template || a.id === template.id);
+    if (!page.actions.some(isQuestion)) throw new Error('Native question missing');
     page.actions = page.actions.map((a) =>
-      a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary'
+      isQuestion(a)
         ? {
             ...a,
             chapterTitle: scene.title ?? a.chapterTitle,
@@ -618,9 +641,7 @@ export function replaceNativeAssessments(input: {
           }
         : a,
     );
-    const oldQuestion = current.pages[index].actions.find(
-      (a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary',
-    );
+    const oldQuestion = current.pages[index].actions.find(isQuestion);
     const newQuestion = page.actions.find((a) => a.id === oldQuestion?.id);
     const oldResponse = oldQuestion?.response as Record<string, unknown> | undefined;
     const newResponse = newQuestion?.response as Record<string, unknown> | undefined;
@@ -1150,7 +1171,10 @@ function copyTeachingToSlide(
   };
   collect(seed.page.actions);
   collect(seed.assessment);
-  if (seed.page.manualAssessment) newId(seed.page.manualAssessment.id);
+  if (seed.page.manualAssessment) {
+    newId(seed.page.manualAssessment.id);
+    if (seed.page.manualAssessment.optionsObjectId) newId(seed.page.manualAssessment.optionsObjectId);
+  }
   // Generated motion and focus IDs also identify the cues when audio or timing is regenerated.
   for (const action of seed.page.actions) {
     if (action.type !== 'speech' || !Array.isArray(action.visualCues)) continue;
@@ -1235,6 +1259,11 @@ export function nativeTeachingTarget(objectId: string, tree?: LiveShape[]): unkn
     : (api?.WordControl?.m_oLogicDocument?.Slides ?? []).flatMap(slideShapes);
   const matches = shapes.filter((shape: LiveShape) => live!.objects.get(shape)?.logicalId === objectId);
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function retainNativeTeachingObject(previous: LiveShape, next: LiveShape) {
+  const identity = live?.objects.get(previous);
+  if (identity) live!.objects.set(next, identity);
 }
 
 /** Export current slide order and package shape IDs together with the teaching carrier. */

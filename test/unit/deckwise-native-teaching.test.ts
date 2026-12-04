@@ -746,6 +746,52 @@ it('opens the existing assessment editor from native data and saves question ima
   }
 });
 
+it('opens a new manual Quiz in the standard editor and only persists its checkpoint on save', async () => {
+  const { parts, add, data } = mount(false, [{ cSld: { spTree: [] } }]);
+  const root = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
+  const manualAssessment = {
+    id: 'question',
+    kind: 'quiz',
+    locale: 'zh',
+    questionObjectId: 'question-shape',
+    optionsObjectId: 'option-shape',
+  };
+  root.documentElement.textContent = JSON.stringify({
+    ...data,
+    pages: [{ ...data.pages[0], assessmentKind: 'quiz', manualAssessment }],
+  });
+  parts[0].Delete();
+  add(new XMLSerializer().serializeToString(root));
+  const opened = (await routeNativeTeaching('open', { manualAssessmentDraft: true }, 1))!.value as any;
+  const scene = opened.assessment.classroom.scenes[0];
+  const question = scene.content.questions[0];
+  expect(question).toMatchObject({ id: 'question', question: '' });
+  expect(readNativeTeaching()?.pages[0].actions.map((action) => action.id)).toEqual(['speech']);
+
+  question.question = 'Which shape is round?';
+  question.options[0].label = 'Circle';
+  question.options[1].label = 'Square';
+  question.answer = ['A'];
+  await routeNativeTeaching(
+    'assessment-write',
+    {
+      manualAssessmentDraft: true,
+      projectId: opened.assessment.projectId,
+      expectedRevision: opened.assessment.revision,
+      expectedSourceRevision: opened.assessment.sourceRevision,
+      classroom: opened.assessment.classroom,
+      changedPageIds: ['page'],
+    },
+    1,
+  );
+  const reopened = (await routeNativeTeaching('open', {}, 1))!.value as any;
+  expect(reopened.assessment.classroom.scenes[0].content.questions[0]).toEqual(question);
+  expect(readNativeTeaching()?.pages[0].actions).toMatchObject([
+    { id: 'speech', text: 'Before', audioAssetId: 'old' },
+    { id: 'question', question: 'Which shape is round?', response: { answerIndices: [0] } },
+  ]);
+});
+
 it('keeps discussion reference prompts outside the strict playback action through slide duplication', async () => {
   const slide = {
     cSld: { spTree: [] },

@@ -1,4 +1,5 @@
 import { requireEditorContext } from './editor-bridge';
+import { assessmentTextStyle } from '../deckwise-manual-assessment';
 import { readPresentationShapeText } from './slide-text-read';
 
 /** Replace only the explicitly bound question; native history retains the original runs. */
@@ -23,7 +24,13 @@ export function prepareAssessmentText(page: number, drawing: any, before: string
       after.split(/\r?\n/).forEach((line, index) => {
         const paragraph = index ? builder.CreateParagraph() : content.GetElement(0);
         paragraph.Paragraph.Set_Pr(paragraphPr.Copy());
-        paragraph.AddText(line).SetTextPr(textPr);
+        const run = paragraph.AddText(line);
+        run.SetTextPr(textPr);
+        const family = textPr.RFonts?.Ascii?.Name;
+        const bold = textPr.Bold === true;
+        const style = assessmentTextStyle(line, family, bold);
+        if (style.fontFace !== family) paragraph.SetFontFamily(style.fontFace);
+        if (style.bold !== bold) paragraph.SetBold(style.bold);
         if (index) content.Push(paragraph);
       });
       if (readPresentationShapeText(drawing).trim() !== after.trim())
