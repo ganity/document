@@ -1,5 +1,6 @@
 import { requireEditorContext } from './editor-bridge';
 import { getReadonlyMode } from '../onlyoffice/readonly';
+import { assessmentTextStyle } from '../deckwise-manual-assessment';
 import { readPresentationShapeText } from './slide-text-read';
 
 type TextElement = {
@@ -111,9 +112,10 @@ export function prepareAssessmentInsertion(after: number, projection?: Assessmen
               const paragraph = i ? builder.CreateParagraph() : content.GetElement(0);
               paragraph.AddText(line);
               paragraph.SetFontSize(element.style.fontSizePt * 2);
-              paragraph.SetBold(element.style.fontWeight >= 600);
+              const style = assessmentTextStyle(line, element.style.fontFace, element.style.fontWeight >= 600);
+              paragraph.SetBold(style.bold);
               paragraph.SetColor(...rgb(element.style.color));
-              paragraph.SetFontFamily(element.style.fontFace);
+              paragraph.SetFontFamily(style.fontFace);
               if (i) content.Push(paragraph);
             });
           }
@@ -129,15 +131,11 @@ export function prepareAssessmentInsertion(after: number, projection?: Assessmen
         logic.insertSlide(after + 1, inserted);
       }
       if (logic.Slides[after + 1] !== inserted) throw new Error('Assessment page insertion could not be verified');
-      logic.Recalculate({ Drawings: { All: true, Map: {} } });
-      logic.Document_UpdateInterfaceState();
-      logic.DrawingDocument.UpdateThumbnailsAttack();
       return inserted;
     },
     restore() {
       const index = logic.Slides.indexOf(inserted);
       if (index >= 0) logic.removeSlide(index);
-      logic.Recalculate({ Drawings: { All: true, Map: {} } });
     },
   };
 }

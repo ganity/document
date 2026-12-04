@@ -1,5 +1,5 @@
 import { DOCUMENT_TYPE_MAP } from '@ranuts/shared/document-utils';
-import { getSdkEditorApi, measureEditorElementWidth } from './sdk-api';
+import { getSdkEditorApi, measureEditorElementWidth, type SdkEditorApi } from './sdk-api';
 
 /**
  * Phone-sized viewports (GitHub #145). The vendor ships a separate mobile app
@@ -74,6 +74,43 @@ export function compactViewportCustomization(): Record<string, unknown> {
 let compactLayoutApplied: boolean | null = null;
 let foldedByUs = { thumbnails: false, notes: false, rulers: false };
 
+const patchedThumbnails = new WeakSet<SdkEditorApi>();
+
+function installSlideThumbnailSync(api: SdkEditorApi): void {
+  const control = api.WordControl;
+  const splitter = control?.splitters?.[0];
+  const show = api.ShowThumbnails;
+  const resize = control?.onSplitterResize;
+  if (!splitter || !show || !resize || !api.syncOnThumbnailsShow || patchedThumbnails.has(api)) return;
+  patchedThumbnails.add(api);
+
+  // The native button updates its own state after ShowThumbnails returns.
+  const syncMenu = () => queueMicrotask(() => api.syncOnThumbnailsShow?.());
+  let visible = splitter.position > 0;
+  control.onSplitterResize = function (skipResize) {
+    resize.call(this, skipResize);
+    const nowVisible = splitter.position > 0;
+    if (visible !== nowVisible) {
+      visible = nowVisible;
+      if (nowVisible) foldedByUs.thumbnails = false;
+      syncMenu();
+    }
+  };
+  api.ShowThumbnails = function (open) {
+    const preferred = splitter.savedPosition > 0 ? splitter.savedPosition : 70;
+    if (open && splitter.position === 0 && control.Width) {
+      // Native resize skips the hidden splitter, leaving its width limits stale.
+      const max = Math.floor(Math.min((control.Width * 25.4) / 96 / 3, 80));
+      splitter.setLimits(Math.floor(max / 4), max);
+    }
+    show.call(this, open);
+    if (open) {
+      if (splitter.position === 0) syncMenu();
+      else if (splitter.initialPosition === 0) splitter.initialPosition = preferred;
+    }
+  };
+}
+
 /** Forget the tracked layout state; a newly mounted editor starts over. */
 export function resetCompactLayoutState(): void {
   compactLayoutApplied = null;
@@ -122,6 +159,7 @@ export function syncCompactLayout(documentType: string, options: { force?: boole
 
   try {
     if (isSlide && typeof api.ShowThumbnails === 'function') {
+      installSlideThumbnailSync(api);
       if (compact && !foldedByUs.thumbnails) {
         // A third of a phone viewport goes to slide thumbnails, and each of
         // them is its own canvas. Collapsing the panel is both the width and

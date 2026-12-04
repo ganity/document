@@ -2815,12 +2815,7 @@ export function mountDeckwiseTeachingSidebar(
     menu.className = 'teaching-new-slide';
     // Keep the SDK from redirecting focus to the canvas while using this menu.
     menu.setAttribute('oo_editor_input', 'true');
-    const trigger = element('summary');
-    const plus = element('span', '+');
-    const arrow = element('span', '▾');
-    plus.setAttribute('aria-hidden', 'true');
-    arrow.setAttribute('aria-hidden', 'true');
-    trigger.append(plus, english ? 'New' : '新建', arrow);
+    const trigger = element('summary', english ? 'New' : '新建');
     trigger.setAttribute('aria-label', english ? 'New slide' : '新建页面');
     const options = element('div');
     options.className = 'teaching-new-slide-options';
@@ -2869,6 +2864,7 @@ export function mountDeckwiseTeachingSidebar(
     const form = element('form');
     form.dataset.manualAssessment = '';
     const fields = element('fieldset');
+    fields.setAttribute('oo_editor_input', 'true');
     fields.disabled = !editable() || getReadonlyMode() || nativeSlideshow;
     fields.append(
       element(
@@ -2878,10 +2874,10 @@ export function mountDeckwiseTeachingSidebar(
     );
     if (!checkpoint) fields.append(element('p', english ? 'Question incomplete' : '题目待完善'));
     form.append(fields);
-    const textarea = (title: string, value: string, maxLength: number, required = false) => {
+    const textarea = (title: string, value: string, maxLength: number, required = false, rows = 2) => {
       const label = element('label', title);
       const input = element('textarea');
-      Object.assign(input, { value, maxLength, required, rows: 2 });
+      Object.assign(input, { value, maxLength, required, rows });
       label.append(input);
       fields.append(label);
       return input;
@@ -2893,6 +2889,7 @@ export function mountDeckwiseTeachingSidebar(
           checkpoint?.response?.options.join('\n') ?? '',
           603,
           true,
+          4,
         )
       : undefined;
     const answer = element('select');
@@ -3018,7 +3015,7 @@ export function mountDeckwiseTeachingSidebar(
   function render(preserveLesson?: LessonRun) {
     if (!panel) return;
     stopAudio(preserveLesson);
-    const scrollTop = panel.querySelector('.teaching-flow')?.scrollTop ?? 0;
+    const scrollTop = panel.querySelector('.teaching-content')?.scrollTop ?? 0;
     panel.replaceChildren();
     renderedEditable = editable();
     if (!actions.some((action) => action.id === selectedActionId)) selectedActionId = actions[0]?.id ?? null;
@@ -3143,7 +3140,9 @@ export function mountDeckwiseTeachingSidebar(
           getLanguage() === 'en' ? 'This slide is locked. Teaching is read-only.' : '本页已锁定，教学内容只读。',
         ),
       );
-    if (template) panel.append(renderManualAssessment(template));
+    const content = element('div');
+    content.className = 'teaching-content';
+    if (template) content.append(renderManualAssessment(template));
     const flow = element('div');
     flow.className = 'teaching-flow';
     flow.setAttribute('role', 'list');
@@ -3172,8 +3171,9 @@ export function mountDeckwiseTeachingSidebar(
       );
       statusBar.append(info);
     }
-    panel.append(flow);
-    if (!actions.length)
+    content.append(flow);
+    panel.append(content);
+    if (!actions.length && !template)
       panel.append(
         element(
           'p',
@@ -3606,8 +3606,9 @@ export function mountDeckwiseTeachingSidebar(
     decorateTeachingButton(saveButton, 'save', true);
     history.append(saveButton);
     panel.append(footer);
-    flow.scrollTop = scrollTop;
-    flow.querySelector<HTMLElement>('[data-selected]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    content.scrollTop = scrollTop;
+    if (!template || selectedActionId !== template.id)
+      flow.querySelector<HTMLElement>('[data-selected]')?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
   }
 
   function showPanel(next: 'teaching' | 'images' | null) {

@@ -288,6 +288,30 @@ test.describe('viewport follow on a live editor (real editor)', () => {
     expect(wideAgain.thumbnails).toBeGreaterThan(0);
     expect(wideAgain.rightMenu).toBeGreaterThan(0);
     expect(wideAgain.notesShown).toBe(true);
+
+    const thumbs = page.frameLocator('iframe[name=frameEditor]').locator('#left-btn-thumbs');
+    const thumbWidth = () => expect.poll(async () => (await read()).thumbnails);
+    await page.setViewportSize({ width: 590, height: 900 });
+    await thumbWidth().toBe(0);
+    await expect(thumbs).not.toHaveClass(/\bactive\b/);
+    await thumbs.click();
+    await thumbWidth().toBeGreaterThan(0);
+    await thumbs.click();
+    await thumbWidth().toBe(0);
+    await thumbs.click();
+    await thumbWidth().toBeGreaterThan(0);
+
+    await page.setViewportSize({ width: 48, height: 900 });
+    await thumbWidth().toBe(0);
+    await page.setViewportSize({ width: 570, height: 900 });
+    await expect(thumbs).not.toHaveClass(/\bactive\b/);
+    await thumbs.click();
+    await thumbWidth().toBeGreaterThan(0);
+    await thumbs.click();
+    await thumbWidth().toBe(0);
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await expect.poll(async () => (await read()).notesShown).toBe(true);
+    expect((await read()).thumbnails).toBe(0);
   });
 
   test('a document opened in a narrow window gets its panels back when it is widened', async ({ page }) => {

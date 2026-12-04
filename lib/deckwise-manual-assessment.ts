@@ -8,6 +8,40 @@ export type ManualAssessment = {
   optionsObjectId?: string;
 };
 
+export function manualAssessmentCheckpoint(pageId: string, template: ManualAssessment) {
+  const quiz = template.kind === 'quiz';
+  return {
+    id: template.id,
+    type: 'interaction_checkpoint',
+    checkpointId: template.id,
+    checkpointKind: 'chapter_summary',
+    chapterId: pageId,
+    chapterTitle: quiz
+      ? template.locale === 'en'
+        ? 'Practice'
+        : '课堂测验'
+      : template.locale === 'en'
+        ? 'Classroom discussion'
+        : '课堂互动问答',
+    question: '',
+    response: { kind: quiz ? 'single' : 'discussion', options: quiz ? ['', ''] : [], answerIndices: [] as number[] },
+    referenceAnswer: { summary: '', keyPoints: [] as string[] },
+    context: { chapterSummary: '', sourceSceneIds: [pageId] },
+  };
+}
+
+export function manualQuizOptionLabel(label: string, value: string): string {
+  const prefix = /^([A-D])[.．、)）]\s*(.+)$/iu.exec(label);
+  return prefix?.[1].toUpperCase() === value ? prefix[2].trim() || label : label;
+}
+
+/** The bundled Noto Sans SC bold face can collapse glyph advances in the PPT canvas. */
+export function assessmentTextStyle(text: string, fontFace: string, bold: boolean) {
+  if (fontFace !== 'Noto Sans SC' || !bold) return { fontFace, bold };
+  // eslint-disable-next-line no-control-regex -- Keep line breaks and tabs in Latin-only text.
+  return /^[\x00-\u024f\u2000-\u206f]+$/u.test(text) ? { fontFace: 'Arial', bold } : { fontFace, bold: false };
+}
+
 export function manualAssessmentProjection(pageId: string, template: ManualAssessment): AssessmentProjection {
   const english = template.locale === 'en';
   const text = (id: string, content: string, bboxPx: number[], fontSizePt: number, color: string, bold = false) => ({

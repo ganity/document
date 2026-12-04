@@ -27,6 +27,18 @@ async function png(canvas: HTMLCanvasElement) {
   return blob;
 }
 
+export async function assessmentImagePng(blob: Blob, width: number, height: number) {
+  const { canvas: source } = await imageCanvas(blob);
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.min(2048, Math.round(width * 2)));
+  canvas.height = Math.max(1, Math.min(2048, Math.round(height * 2)));
+  const scale = Math.min(canvas.width / source.width, canvas.height / source.height);
+  const w = source.width * scale,
+    h = source.height * scale;
+  canvas.getContext('2d')!.drawImage(source, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+  return new Uint8Array(await (await png(canvas)).arrayBuffer());
+}
+
 export function readPageStyleReference() {
   const api = requireEditorContext().api as {
     getCurrentPage?(): number;

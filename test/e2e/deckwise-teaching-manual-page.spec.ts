@@ -55,14 +55,40 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
   const toolbar = sidebar.locator('.teaching-statusbar');
   const newSlide = toolbar.locator(':scope > :first-child > summary');
   const options = toolbar.locator('.teaching-new-slide-options');
+  await sidebar.evaluate((node) => {
+    const logic = (node.ownerDocument.defaultView as any).editor.WordControl.m_oLogicDocument;
+    const recalculate = logic.Recalculate;
+    logic.Recalculate = function (data: any) {
+      if (data?.Drawings?.All) node.setAttribute('data-test-full-recalculate', 'true');
+      return recalculate.call(this, data);
+    };
+  });
+  const currentPage = () => sidebar.evaluate((node) => (node.ownerDocument.defaultView as any).editor.getCurrentPage());
   const create = async (title: string) => {
     await newSlide.click();
+    const previousPage = await currentPage();
+    await sidebar.evaluate((node) => node.removeAttribute('data-test-full-recalculate'));
     await options.getByRole('button', { name: title, exact: true }).click();
     await expect(options).toBeHidden();
+    await expect.poll(currentPage).toBe(previousPage + 1);
+    await expect(sidebar).not.toHaveAttribute('data-test-full-recalculate', 'true');
   };
   const view = sidebar.locator('[data-status]');
   const question = sidebar.locator('[data-manual-assessment]');
   const save = question.getByRole('button', { name: 'Save question' });
+  const expectScrollableForm = async () => {
+    await expect(question).toBeVisible();
+    expect(
+      await question.evaluate((form) => {
+        const fields = [...form.querySelectorAll('label')].map((label) => label.getBoundingClientRect());
+        return fields.every((field, i) => field.width === fields[0].width && (!i || field.top >= fields[i - 1].bottom));
+      }),
+    ).toBe(true);
+    await expect(save).not.toBeInViewport();
+    await save.scrollIntoViewIfNeeded();
+    await expect(save).toBeInViewport({ ratio: 1 });
+    await expect(newSlide).toBeInViewport({ ratio: 1 });
+  };
   const slideText = async (number: number, suffix: string) =>
     page
       .frames()
@@ -102,9 +128,14 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
   await create('Blank slide');
   await expect.poll(async () => (await teaching()).project.pages.length).toBe(2);
   expect((await teaching('open', 2)).project.pages[1].actions).toEqual([]);
+  await sidebar.evaluate((node) => {
+    node.style.width = '230px';
+    node.style.height = '370px';
+  });
   await create('Quiz');
   await expect(question.getByRole('textbox', { name: 'Question', exact: true })).toBeFocused();
   await expect(question.getByText('Question incomplete')).toBeVisible();
+  await expectScrollableForm();
   const draft = (await teaching('open', 3)).project.pages[2];
   expect(draft.actions).toEqual([]);
   await sidebar.getByRole('button', { name: 'Play full lesson' }).click();
@@ -113,7 +144,10 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
   await expect(view).toContainText('Save the question to preview this slide.');
   await question.getByRole('textbox', { name: 'Question', exact: true }).fill('Which answer fits?');
   await question.getByRole('textbox', { name: /Options/ }).fill('First\nSecond\nThird');
-  await question.getByRole('combobox', { name: 'Correct answer' }).selectOption('1');
+  const correctAnswer = question.getByRole('combobox', { name: 'Correct answer' });
+  await correctAnswer.focus();
+  await expect(correctAnswer).toBeFocused();
+  await correctAnswer.selectOption('1');
   await question.getByRole('textbox', { name: 'Explanation' }).fill('Second fits.');
   await save.click();
   await expect(view).toHaveText('Question saved.');
@@ -144,6 +178,7 @@ test('new teaching pages keep PPT text and questions in one undoable edit', asyn
   }
 
   await create('Discussion');
+  await expectScrollableForm();
   await question.getByRole('textbox', { name: 'Question', exact: true }).fill('What would you do?');
   await question.getByRole('textbox', { name: 'Reference answer' }).fill('Ask the team.');
   await question.getByRole('textbox', { name: /Key points/ }).fill('Listen\nCheck assumptions');

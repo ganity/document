@@ -174,11 +174,13 @@ export const teachingFlowStyles = `
   .deckwise-teaching-sidebar .teaching-statusbar { display:flex; align-items:center; gap:4px; padding:4px 16px 10px; flex:none; position:relative; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status] { flex:1; min-width:0; margin:0; font-size:11px; color:var(--teaching-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .deckwise-teaching-sidebar .teaching-statusbar [data-status][role=alert] { color:#b54735; white-space:normal; }
-  .deckwise-teaching-sidebar .teaching-new-slide { flex:none; position:relative; }
-  .deckwise-teaching-sidebar .teaching-new-slide summary { list-style:none; display:flex; align-items:center; gap:4px; height:28px; padding:0 6px; border:1px solid var(--teaching-line); border-radius:7px; white-space:nowrap; cursor:pointer; }
+  .deckwise-teaching-sidebar .teaching-new-slide { flex:none; position:relative; margin-inline-end:3px; }
+  .deckwise-teaching-sidebar .teaching-new-slide summary { list-style:none; display:flex; align-items:center; gap:6px; height:28px; padding:0 8px; border-radius:7px; font-weight:600; white-space:nowrap; cursor:pointer; }
   .deckwise-teaching-sidebar .teaching-new-slide summary::-webkit-details-marker { display:none; }
-  .deckwise-teaching-sidebar .teaching-new-slide summary:hover,.deckwise-teaching-sidebar .teaching-new-slide[open] summary { background:var(--teaching-surface); }
-  .deckwise-teaching-sidebar .teaching-new-slide-options { position:absolute; z-index:7; inset-block-start:100%; inset-inline-start:0; min-width:132px; padding:4px; border:1px solid var(--teaching-line); border-radius:8px; background:var(--background-normal,#fff); box-shadow:0 4px 12px #0003; }
+  .deckwise-teaching-sidebar .teaching-new-slide summary::after { content:''; width:5px; height:5px; border:solid currentColor; border-width:0 1px 1px 0; opacity:.7; transform:translateY(-1px) rotate(45deg); }
+  .deckwise-teaching-sidebar .teaching-new-slide summary:hover,.deckwise-teaching-sidebar .teaching-new-slide[open] summary { background:color-mix(in srgb,currentColor 9%,transparent); }
+  .deckwise-teaching-sidebar .teaching-new-slide[open] summary::after { transform:translateY(1px) rotate(225deg); }
+  .deckwise-teaching-sidebar .teaching-new-slide-options { position:absolute; z-index:7; inset-block-start:calc(100% + 3px); inset-inline-start:0; min-width:132px; padding:4px; border:1px solid var(--teaching-line); border-radius:8px; background:var(--background-normal,#fff); box-shadow:0 4px 12px #0003; }
   .deckwise-teaching-sidebar .teaching-new-slide-options button { display:flex; justify-content:flex-start; width:100%; }
   @container (max-width:245px) {
     .deckwise-teaching-sidebar .teaching-statusbar:has(.teaching-new-slide) { padding-inline:4px; gap:2px; }
@@ -199,7 +201,18 @@ export const teachingFlowStyles = `
   .deckwise-teaching-sidebar .teaching-page-info summary svg { width:16px; height:16px; }
   .deckwise-teaching-sidebar .teaching-page-info[open] summary { color:var(--teaching-accent); background:var(--teaching-surface); }
   .deckwise-teaching-sidebar .teaching-page-info p { position:absolute; z-index:5; top:100%; right:12px; left:12px; margin:0; padding:12px; border:1px solid var(--teaching-line); border-radius:8px; background:var(--background-normal,#fff); box-shadow:0 4px 12px #00000012; font-size:12px; overflow-wrap:anywhere; }
-  .deckwise-teaching-sidebar .teaching-flow { overflow:auto; min-height:0; flex:1; padding:14px 12px 20px; background:var(--teaching-surface); border-block:1px solid var(--teaching-line); scrollbar-width:thin; }
+  .deckwise-teaching-sidebar .teaching-content { overflow:auto; min-height:0; flex:1; padding:14px 12px 20px; background:var(--teaching-surface); border-block:1px solid var(--teaching-line); scrollbar-width:thin; }
+  .deckwise-teaching-sidebar [data-manual-assessment] { margin:0 0 10px; padding:12px; border:1px solid var(--teaching-line); border-radius:10px; background:var(--background-normal,#fff); }
+  .deckwise-teaching-sidebar [data-manual-assessment] fieldset { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; min-width:0; margin:0; padding:0; border:0; }
+  .deckwise-teaching-sidebar [data-manual-assessment] legend { margin:0 0 8px; padding:0; border:0; color:inherit; font:inherit; font-size:14px; font-weight:600; }
+  .deckwise-teaching-sidebar [data-manual-assessment] p { margin:0; color:var(--teaching-muted); }
+  .deckwise-teaching-sidebar [data-manual-assessment] label { position:relative; display:grid; grid-template-columns:minmax(0,1fr); gap:4px; margin:0; font-weight:500; }
+  .deckwise-teaching-sidebar [data-manual-assessment] :is(textarea,select) { width:100%; min-width:0; margin:0; color:inherit; background:var(--teaching-surface); }
+  .deckwise-teaching-sidebar [data-manual-assessment] textarea { min-height:52px; resize:vertical; }
+  .deckwise-teaching-sidebar [data-manual-assessment] select { appearance:none; min-height:34px; padding-inline-end:28px; }
+  .deckwise-teaching-sidebar [data-manual-assessment] label:has(> select)::after { content:''; position:absolute; inset-inline-end:12px; inset-block-end:15px; width:6px; height:6px; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg); pointer-events:none; }
+  .deckwise-teaching-sidebar [data-manual-assessment] button[type=submit] { justify-self:end; min-height:34px; padding:6px 14px; font-weight:600; border-color:var(--teaching-line); background:color-mix(in srgb,var(--teaching-accent) 16%,var(--background-normal,#fff)); }
+  .deckwise-teaching-sidebar [data-manual-assessment] button[type=submit]:hover:not(:disabled) { background:color-mix(in srgb,var(--teaching-accent) 26%,var(--background-normal,#fff)); }
   .deckwise-teaching-sidebar .teaching-flow article { position:relative; padding:0; margin:0 0 8px; border:1px solid transparent; border-radius:10px; }
   .deckwise-teaching-sidebar .teaching-flow article[data-selected] { background:var(--background-normal,#fff); border-color:color-mix(in srgb,var(--teaching-accent) 28%,var(--teaching-line)); box-shadow:0 2px 5px #00000004; }
   .deckwise-teaching-sidebar .teaching-flow article[data-playing] { box-shadow:inset 3px 0 var(--teaching-accent); }
