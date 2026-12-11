@@ -141,9 +141,94 @@ function readNativeTeachingCarrier(): NativeTeaching | undefined {
 export function hasNativeTeaching(): boolean {
   return nativeTeachingParts().length > 0;
 }
+export type OnlineTeachingSeed = {
+  project: { teachingRevision: string; pages: Page[] };
+  mapping: { pages: { pageId: string; importPageId: string; objects: { objectId: string; importElementId: string }[] }[] };
+};
+let onlineSeed: { api: unknown; originalRevision: string; value: NativeTeaching } | undefined;
+let onlineAudio: { api: unknown; read: (id: string) => Promise<Blob> } | undefined;
+
+export async function loadOnlineTeaching(
+  loadSeed: () => Promise<OnlineTeachingSeed | null>,
+  readAudio: (id: string) => Promise<Blob>,
+): Promise<NativeTeaching | undefined> {
+  const api = getEditorApi();
+  onlineAudio = { api, read: readAudio };
+  const carrier = readNativeTeachingCarrier();
+  if (!carrier?.generation || !carrier.revision.startsWith('revision-')) return readNativeTeaching();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(carrier.revision)));
+  const id = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 40);
+  // A subsequent native save keeps the document ID but has its own revision.
+  if (carrier.documentId !== 'native-' + id) return readNativeTeaching();
+  const seed = await loadSeed();
+  if (!seed || api !== getEditorApi() || readNativeTeachingCarrier()?.revision !== carrier.revision) return readNativeTeaching();
+  const { pages, teachingRevision } = seed.project;
+  const identity = carrier.identity as { pages: { pageId: string; objects: ObjectIdentity[] }[] };
+  if (pages.length !== carrier.pages.length || identity?.pages?.length !== pages.length || seed.mapping.pages.length !== pages.length ||
+      seed.mapping.pages.some((page, index) => page.pageId !== pages[index].pageId || page.importPageId !== `page_${index + 1}`))
+    throw new Error('团队讲解词与当前课件页不匹配');
+  const pageIds = new Map(carrier.pages.map((page, index) => [page.pageId, pages[index].pageId]));
+  const value: NativeTeaching = {
+    ...carrier,
+    revision: teachingRevision,
+    pages: structuredClone(pages),
+    identity: {
+      ...identity,
+      pages: identity.pages.map((page, index) => {
+        const bindings = seed.mapping.pages[index].objects;
+        const objects = page.objects.map((object, objectIndex) => {
+          const binding = bindings.find((entry) => entry.objectId === object.logicalId) ??
+            // shortcut: Older team mappings use parser positions for flat shapes. Use explicit shape IDs when stored by the team service.
+            (bindings.length === page.objects.length &&
+              bindings.find((entry) => entry.importElementId.match(/^pptx_(?:image|text|shape|line|table|formula)_([1-9]\d*)$/)?.[1] === String(objectIndex + 1)));
+          return binding ? { ...object, logicalId: binding.objectId } : object;
+        });
+        if (new Set(objects.map((object) => object.logicalId)).size !== objects.length)
+          throw new Error('团队讲解词的课件对象映射有冲突');
+        return { pageId: pages[index].pageId, objects };
+      }),
+    },
+  };
+  for (const key of ['assessments', 'checkpointDetails', 'objectSemantics'] as const) {
+    const rows = carrier[key] as Record<string, unknown> | undefined;
+    if (rows) value[key] = Object.fromEntries(Object.entries(rows).map(([id, row]) => [pageIds.get(id) ?? id, row]));
+  }
+  const generation = carrier.generation as { pages?: { pageId: string }[] };
+  if (Array.isArray(generation.pages))
+    value.generation = { ...generation, pages: generation.pages.map((page) => ({ ...page, pageId: pageIds.get(page.pageId) ?? page.pageId })) };
+  // Older desktop saves kept standalone assessments in the PPTX and stored their readings separately.
+  for (const [index, page] of value.pages.entries()) {
+    if (page.actions.some((action) => action.type === 'interaction_checkpoint')) continue;
+    const quiz = (value.assessments as Record<string, { questions?: { question: string }[] }> | undefined)?.[page.pageId];
+    const planned = generation.pages?.[index] as { teaching?: { pageType?: string } } | undefined;
+    const discussion = ['interactive', 'pbl'].includes(planned?.teaching?.pageType ?? '');
+    if (!discussion && quiz?.questions?.length !== 1) continue;
+    const original = carrier.pages[index].actions.find((action) =>
+      action.type === 'interaction_checkpoint' && action.checkpointKind === 'chapter_summary' &&
+      (discussion ? typeof action.question === 'string' && !!action.question.trim() : action.question === quiz?.questions?.[0].question) &&
+      !page.actions.some((current) => current.id === action.id),
+    );
+    if (!original) continue;
+    const checkpoint = structuredClone(original);
+    const context = checkpoint.context as { sourceSceneIds?: string[] } | undefined;
+    if (context?.sourceSceneIds) context.sourceSceneIds = context.sourceSceneIds.map((id) => pageIds.get(id) ?? id);
+    if (typeof checkpoint.chapterId === 'string') checkpoint.chapterId = pageIds.get(checkpoint.chapterId) ?? checkpoint.chapterId;
+    page.actions.push(checkpoint);
+  }
+  onlineSeed = { api, originalRevision: carrier.revision, value };
+  live = undefined;
+  return readNativeTeaching();
+}
+
+function teachingBase(carrier: NativeTeaching): NativeTeaching {
+  const seed = onlineSeed;
+  return seed && seed.api === getEditorApi() && seed.originalRevision === carrier.revision &&
+    seed.value.documentId === carrier.documentId ? seed.value : carrier;
+}
+
 export function readNativeTeaching(): NativeTeaching | undefined {
   const carrier = readNativeTeachingCarrier();
-  return carrier ? projectNativeTeaching(carrier) : undefined;
+  return carrier ? projectNativeTeaching(teachingBase(carrier)) : undefined;
 }
 
 /** A single native action replaces the carrier; native keyboard undo sees the same change. */
@@ -689,6 +774,10 @@ function commitNativeTeaching(
 export async function nativeTeachingAudio(assetId: string): Promise<Blob> {
   const teaching = readNativeTeaching();
   const media = teaching?.media.filter((m) => m.id === assetId);
+  const remote = onlineAudio;
+  if (!media?.length && remote && remote.api === getEditorApi() && /^[a-f0-9-]{36}$/.test(assetId) &&
+      teaching?.pages.some((page) => page.actions.some((action) => action.audioAssetId === assetId)))
+    return remote.read(assetId);
   if (!media || media.length !== 1) throw new Error('Native teaching audio missing');
   let item = media[0];
   if (item.data === undefined) {
@@ -794,6 +883,7 @@ export async function adoptNativeTeachingAudio(input: {
   bytes: ArrayBuffer;
   durationMs: number;
   kind?: 'music' | 'video';
+  questionText?: string;
 }) {
   if (getReadonlyMode()) throw new Error('Teaching is read-only');
   if (
@@ -822,6 +912,20 @@ export async function adoptNativeTeachingAudio(input: {
   const next = { ...current, pages: structuredClone(current.pages), media: [...current.media] };
   const page = next.pages.find((p) => p.pageId === input.pageId);
   let action = page?.actions.find((a) => a.id === input.actionId);
+  if (page && !page.locked && input.questionText !== undefined) {
+    if (action && (action.type !== 'speech' || action.audioAssetId))
+      throw new Error('题目语音已变化，请重新打开课件。');
+    if (!action) {
+      if (!/^[\w.-]{1,128}$/.test(input.actionId) || page.actions.length >= 1000)
+        throw new Error('Invalid native media action');
+      action = { id: input.actionId, type: 'speech', text: input.questionText };
+      page.actions.unshift(action);
+    } else if (action.text !== input.questionText) {
+      action.text = input.questionText;
+      delete action.visualCues;
+      delete action.attention;
+    }
+  }
   if (
     page &&
     !page.locked &&
@@ -1140,8 +1244,9 @@ export function prepareNativeTeachingSave(): void {
 }
 
 export function synchronizeNativeTeachingStructure(): void {
-  const current = readNativeTeachingCarrier();
-  if (!current) return;
+  const carrier = readNativeTeachingCarrier();
+  if (!carrier) return;
+  const current = teachingBase(carrier);
   const teaching = projectNativeTeaching(current);
   const saved = current.identity as { pages?: Array<{ objects: ObjectIdentity[] }> } | undefined;
   const projected = teaching.identity as typeof saved;
@@ -1155,6 +1260,7 @@ export function synchronizeNativeTeachingStructure(): void {
     });
   });
   if (
+    current !== carrier ||
     teaching.pages.length !== current.pages.length ||
     teaching.pages.some((page, index) => page.pageId !== current.pages[index].pageId) ||
     renamed

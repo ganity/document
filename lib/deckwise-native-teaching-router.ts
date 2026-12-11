@@ -137,6 +137,7 @@ export async function routeNativeTeaching(
       stage: { id: teaching.documentId, name: String(teaching.title ?? 'Teaching'), createdAt: 0, updatedAt: 0 },
       createdAt: new Date(0).toISOString(),
       scenes: teaching.pages.map((p, index) => {
+        const planned = Array.isArray(generation?.pages) ? generation.pages.find((g) => g?.pageId === p.pageId) : undefined;
         let checkpoint = pageRole(p)
           ? p.actions.find((a) => a.type === 'interaction_checkpoint' && a.checkpointKind === 'chapter_summary')
           : undefined;
@@ -154,7 +155,7 @@ export async function routeNativeTeaching(
         const reference = checkpoint?.referenceAnswer as any;
         const content =
           (teaching.assessments as Record<string, unknown> | undefined)?.[p.pageId] ??
-          (Array.isArray(generation?.pages) ? generation.pages.find((g) => g?.pageId === p.pageId)?.quiz : undefined) ??
+          planned?.quiz ??
           (checkpoint
             ? {
                 type: 'quiz',
@@ -205,10 +206,37 @@ export async function routeNativeTeaching(
             : undefined;
         const interaction = discussion ? interactionCanvas(p, index + 1, checkpoint) : undefined;
         const actualContent = discussion ? { type: 'slide', canvas: interaction!.canvas } : content;
+        const questionKey = discussion ? checkpoint!.id : (actualContent as any).type === 'quiz' ? p.pageId : undefined;
+        const spokenQuestion = discussion
+          ? checkpoint!.question
+          : questionKey
+            ? (actualContent as any).questions
+                .map((q: { question: string; options?: { value: string; label: string }[] }) =>
+                  [q.question, ...(q.options ?? []).map((o) => `${o.value}. ${o.label}`)].join('\n'),
+                )
+                .join('\n\n')
+            : undefined;
+        const defaultSpeechId = questionKey && `${questionKey}-question-tts`;
+        const questionOnly =
+          questionKey && !discussion
+            ? (actualContent as any).questions.map((q: { question: string }) => q.question).join('\n\n')
+            : spokenQuestion;
+        const questionReadings = questionKey
+          ? p.actions.filter(
+              (a) =>
+                a.type === 'speech' &&
+                (a.text === spokenQuestion || (a.id === defaultSpeechId && a.text === questionOnly)),
+            )
+          : [];
+        const questionSpeech =
+          questionReadings.find((a) => a.id === defaultSpeechId && a.audioAssetId) ??
+          questionReadings.find((a) => a.audioAssetId) ??
+          questionReadings.find((a) => a.id === defaultSpeechId) ??
+          questionReadings[0];
         return {
           id: p.pageId,
           stageId: teaching.documentId,
-          title: String(checkpoint?.chapterTitle ?? `Page ${index + 1}`),
+          title: String(checkpoint?.chapterTitle ?? planned?.title ?? `Page ${index + 1}`),
           order: index,
           type: (actualContent as any).type,
           content: actualContent,
@@ -219,18 +247,15 @@ export async function routeNativeTeaching(
                 id: a.id,
                 type: 'speech',
                 text: a.text,
-                ...(a.audioAssetId ? { audioId: a.audioAssetId } : {}),
+                ...(a.audioAssetId && (a.id !== defaultSpeechId || questionReadings.includes(a))
+                  ? { audioId: a.audioAssetId }
+                  : {}),
               })),
             ...(interactionAction ? [interactionAction] : []),
           ],
           metadata: {
             ...(interaction?.questionId ? { nativeQuestionElementId: interaction.questionId } : {}),
-            assessmentSpeechIds: Object.fromEntries(
-              (checkpoint ? [discussion ? checkpoint.id : p.pageId] : []).map((id) => [
-                id,
-                p.actions.find((s) => s.type === 'speech')?.id ?? `${id}-question-tts`,
-              ]),
-            ),
+            assessmentSpeechIds: questionKey ? { [questionKey]: questionSpeech?.id ?? defaultSpeechId } : {},
           },
         };
       }),
@@ -309,7 +334,8 @@ export async function routeNativeTeaching(
         throw new Error('Invalid native Quiz projection');
       changes.push(await prepareQuizProjection(projection));
     }
-    for (const scene of (args.classroom as any).scenes) {
+    const scenes = structuredClone((args.classroom as any).scenes);
+    for (const scene of scenes) {
       const index = teaching.pages.findIndex((p) => p.pageId === scene.id);
       if (!(args.changedPageIds as string[]).includes(scene.id)) continue;
       const old = before[index];
@@ -327,6 +353,14 @@ export async function routeNativeTeaching(
             JSON.stringify(previous.options?.map(({ value, image }: any) => [value, image]))
         )
           throw new Error('题型、选项数量和配图需要在桌面本地编辑后再同步。');
+        // Old question-only recordings are still current when the question itself is unchanged.
+        const previousReading = old.actions.find((action) =>
+          action.type === 'speech' && action.id === old.metadata.assessmentSpeechIds[old.id] &&
+          'audioId' in action && action.text === previous.question,
+        );
+        const reading = scene.actions?.find((action: any) => action.type === 'speech' && action.id === previousReading?.id);
+        if (reading && previousReading && 'text' in previousReading && next.question === previous.question)
+          reading.text = previousReading.text;
         const text = [
           { suffix: '_title', before: `Quiz · ${old.title}`, after: `Quiz · ${scene.title}` },
           { suffix: '_q0_question', before: previous.question, after: next.question },
@@ -370,7 +404,7 @@ export async function routeNativeTeaching(
     replaceNativeAssessments({
       documentId: teaching.documentId,
       expectedRevision: teaching.revision,
-      scenes: (args.classroom as any).scenes,
+      scenes,
       changedPageIds: args.changedPageIds as string[],
       ...(changes.length
         ? {
@@ -386,6 +420,65 @@ export async function routeNativeTeaching(
         : {}),
     });
     return routeNativeTeaching('assessment-context', {}, pageNumber);
+  }
+  if (online && ['classroom:audio:preview', 'classroom:audio:import'].includes(operation)) {
+    if (
+      args.projectId !== teaching.documentId ||
+      args.expectedRevision !== teaching.revision ||
+      args.expectedSourceRevision !== teaching.revision ||
+      args.sceneId !== page.pageId
+    )
+      throw new Error('Native assessment changed');
+    const scene = assessment().classroom.scenes[pageNumber - 1];
+    if (operation === 'classroom:audio:import') {
+      if (getReadonlyMode() || page.locked) throw new Error('当前题目为只读。');
+      const actionId = String(args.actionId);
+      const questionKey = Object.keys(scene.metadata.assessmentSpeechIds)
+        .find((key) => scene.metadata.assessmentSpeechIds[key] === actionId);
+      const bound = page.actions.find((action) => action.id === actionId);
+      const questions = scene.content.type === 'quiz' ? scene.content.questions : [];
+      const checkpoint = scene.actions.find((action) => action.type === 'interaction_checkpoint' && action.id === questionKey);
+      const question = questions.length === 1
+        ? questions[0].question
+        : checkpoint && 'question' in checkpoint ? checkpoint.question : undefined;
+      const bytes = args.bytes;
+      const mimeType = args.mimeType;
+      const text = actionId === `${questionKey}-question-tts` || !questions.length ? question : bound?.text;
+      if (!questionKey || typeof question !== 'string' || args.question !== question || !question.trim() ||
+          typeof text !== 'string' || bound?.audioAssetId || Object.prototype.toString.call(bytes) !== '[object ArrayBuffer]' ||
+          !(bytes as ArrayBuffer).byteLength || (bytes as ArrayBuffer).byteLength > 16 * 1024 * 1024 ||
+          (mimeType !== 'audio/mpeg' && mimeType !== 'audio/wav'))
+        throw new Error('请核对题目，并选择 16 MB 以内的 MP3 或 WAV。');
+      const header = new Uint8Array(bytes as ArrayBuffer, 0, Math.min((bytes as ArrayBuffer).byteLength, 12));
+      const tag = String.fromCharCode(...header);
+      const matchesAudio = mimeType === 'audio/wav'
+        ? tag.startsWith('RIFF') && tag.slice(8, 12) === 'WAVE'
+        : tag.startsWith('ID3') || (header[0] === 0xff && (header[1] & 0xe0) === 0xe0);
+      if (!matchesAudio) throw new Error('音频文件与所选格式不符。');
+      const audio = await new OfflineAudioContext(1, 1, 44_100).decodeAudioData((bytes as ArrayBuffer).slice(0));
+      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as ArrayBuffer)), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+      ).join('');
+      await adoptNativeTeachingAudio({
+        bytes: bytes as ArrayBuffer, sha256, mimeType,
+        durationMs: Math.round(audio.duration * 1000), assetId: 'tts-' + sha256,
+        documentId: teaching.documentId, expectedRevision: teaching.revision, pageId: page.pageId, actionId,
+        questionText: text,
+      });
+      return routeNativeTeaching('assessment-context', {}, pageNumber, true);
+    }
+    const speech = scene.actions.find((a) => a.type === 'speech' && a.id === args.actionId && 'audioId' in a);
+    if (!speech || !Object.values(scene.metadata.assessmentSpeechIds).includes(speech.id))
+      throw new Error('Native assessment action has no adopted media');
+    return routeNativeTeaching(
+      'tts:preview',
+      {
+        actionId: speech.id,
+        viewId: teaching.documentId + '.' + page.pageId,
+        expectedTeachingRevision: teaching.revision,
+      },
+      pageNumber,
+    );
   }
   if (operation.startsWith('classroom:')) return { value: { nativeService: true } };
   if (operation === 'notes-context') {

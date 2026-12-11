@@ -1,4 +1,4 @@
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   initializeNativeTeaching,
@@ -7,6 +7,7 @@ import {
   nativeAnimationSignatures,
   hasNativeTeaching,
   readNativeTeaching,
+  loadOnlineTeaching,
   replaceNativeTeachingPage,
   replaceNativeTeachingRegion,
   nativeTeachingAudio,
@@ -136,6 +137,131 @@ function mount(
   });
   return { logic, data, parts, frame, add };
 }
+
+it('uses the assigned narration and music over the generated PPTX placeholder, and keeps native edits', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  try {
+    const shape = { sourceId: '4', getUniNvProps: () => ({ cNvPr: { id: 4, name: 'sofa' } }) };
+    const { data, parts, add } = mount(false, [{ cSld: { spTree: [shape] } }]);
+    const originalRevision = 'revision-generated';
+    parts[0].Delete();
+    const root = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
+    root.documentElement.textContent = JSON.stringify({
+      ...data, revision: originalRevision,
+      documentId: 'native-' + createHash('sha256').update(originalRevision).digest('hex').slice(0, 40),
+      pages: [{ pageId: 'page', locked: false, actions: [{ id: 'song', type: 'music_slot', title: '开场家庭儿歌' }] }],
+      generation: { pages: [{ pageId: 'page' }] },
+    });
+    add(new XMLSerializer().serializeToString(root));
+    expect(readNativeTeaching()?.pages[0].actions[0].title).toBe('开场家庭儿歌');
+    const audioId = 'aaaaaaaa-aaaa-8aaa-8aaa-aaaaaaaaaaaa';
+    const readAudio = vi.fn(async () => new Blob(['song'], { type: 'audio/mpeg' }));
+    const teaching = await loadOnlineTeaching(async () => ({
+      project: {
+        teachingRevision: 'assigned',
+        pages: [{ pageId: 'assigned-page', locked: false, actions: [
+          { id: 'speech', type: 'speech', text: '小朋友们，看一看，这是我的家。' },
+          { id: 'song', type: 'audio_clip', audioAssetId: audioId },
+        ] }],
+      },
+      mapping: { pages: [{ pageId: 'assigned-page', importPageId: 'page_1', objects: [
+        { objectId: 'assigned-shape', importElementId: 'pptx_shape_1' },
+      ] }] },
+    }), readAudio);
+    expect(teaching?.pages[0].actions.map((action) => action.type)).toEqual(['speech', 'audio_clip']);
+    expect(teaching?.pages[0].actions[0].text).toBe('小朋友们，看一看，这是我的家。');
+    expect(nativeTeachingObjects(1)[0].objectId).toBe('assigned-shape');
+    expect((await nativeTeachingAudio(audioId)).size).toBe(4);
+
+    replaceNativeTeachingPage({ documentId: teaching!.documentId, expectedRevision: 'assigned', pageId: 'assigned-page',
+      actions: [{ id: 'speech', type: 'speech', text: '团队保存的新讲解。' }, teaching!.pages[0].actions[1]] });
+    const reloadSeed = vi.fn(async () => null);
+    await loadOnlineTeaching(reloadSeed, readAudio);
+    expect(reloadSeed).not.toHaveBeenCalled();
+    expect(readNativeTeaching()?.pages[0].actions[0].text).toBe('团队保存的新讲解。');
+    expect((await nativeTeachingAudio(audioId)).size).toBe(4);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('keeps an older team Quiz editable and retains the recording when only the answer changes', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  try {
+    const { data, parts, add } = mount(false, [{ cSld: { spTree: [] } }]);
+    const originalRevision = 'revision-older-quiz';
+    const quiz = { type: 'quiz', questions: [{
+      id: 'q', type: 'single', question: 'Choose', answer: ['A'],
+      options: [{ value: 'A', label: 'One' }, { value: 'B', label: 'Two' }],
+    }] };
+    parts[0].Delete();
+    const root = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
+    root.documentElement.textContent = JSON.stringify({
+      ...data, revision: originalRevision,
+      documentId: 'native-' + createHash('sha256').update(originalRevision).digest('hex').slice(0, 40),
+      assessments: { page: quiz },
+      generation: { pages: [{ pageId: 'page', title: 'Count', quiz }] },
+      pages: [{ pageId: 'page', locked: false, actions: [{
+        id: 'q', type: 'interaction_checkpoint', checkpointKind: 'chapter_summary', checkpointId: 'q',
+        chapterId: 'page', chapterTitle: 'Count', question: 'Choose',
+        response: { kind: 'single', options: ['One', 'Two'], answerIndices: [0] },
+        referenceAnswer: { summary: '', keyPoints: [] },
+        context: { chapterSummary: 'Count', sourceSceneIds: ['page'] },
+      }] }],
+    });
+    add(new XMLSerializer().serializeToString(root));
+    const pageId = 'assigned-page';
+    const assetId = 'aaaaaaaa-aaaa-8aaa-8aaa-aaaaaaaaaaaa';
+    await loadOnlineTeaching(async () => ({
+      project: { teachingRevision: 'assigned', pages: [{
+        pageId, locked: false,
+        actions: [{ id: pageId + '-question-tts', type: 'speech', text: 'Choose', audioAssetId: assetId }],
+      }] },
+      mapping: { pages: [{ pageId, importPageId: 'page_1', objects: [] }] },
+    }), async () => new Blob(['question'], { type: 'audio/mpeg' }));
+    const opened = (await routeNativeTeaching('assessment-context', {}, 1, true))!.value as any;
+    const classroom = structuredClone(opened.classroom);
+    const scene = classroom.scenes[0];
+    expect(scene.actions[0].audioId).toBe(assetId);
+    scene.content.questions[0].answer = ['B'];
+    // The sidebar prepares the reading by adding the options before sending the edit.
+    scene.actions[0].text = 'Choose\nA. One\nB. Two';
+    delete scene.actions[0].audioId;
+    const saved = (await routeNativeTeaching('assessment-write', {
+      projectId: opened.projectId, expectedRevision: opened.revision,
+      expectedSourceRevision: opened.sourceRevision, classroom, changedPageIds: [pageId],
+    }, 1, true))!.value as any;
+    expect(saved.classroom.scenes[0].content.questions[0].answer).toEqual(['B']);
+    expect(saved.classroom.scenes[0].actions[0]).toMatchObject({ text: 'Choose', audioId: assetId });
+    expect(readNativeTeaching()!.pages[0].actions[1].context).toMatchObject({ sourceSceneIds: [pageId] });
+    const reading = { ...readNativeTeaching()!.pages[0].actions[0] };
+    delete reading.audioAssetId;
+    const checkpoint = readNativeTeaching()!.pages[0].actions[1];
+    const empty = replaceNativeTeachingPage({ documentId: saved.projectId, expectedRevision: saved.revision, pageId,
+      actions: [checkpoint] });
+    const bytes = new TextEncoder().encode('ID3 old recorded question').buffer;
+    const decodeAudioData = vi.fn(async () => ({ duration: 1.25 }));
+    vi.stubGlobal('OfflineAudioContext', class { decodeAudioData = decodeAudioData; });
+    const request = { projectId: saved.projectId, expectedRevision: empty.revision,
+      expectedSourceRevision: empty.revision, sceneId: pageId, actionId: reading.id,
+      question: 'Choose', mimeType: 'audio/mpeg', bytes };
+    state.readonly = true;
+    await expect(routeNativeTeaching('classroom:audio:import', request, 1, true)).rejects.toThrow('只读');
+    state.readonly = false;
+    await expect(routeNativeTeaching('classroom:audio:import', { ...request, question: 'Different question' }, 1, true)).rejects.toThrow('核对题目');
+    expect(decodeAudioData).not.toHaveBeenCalled();
+    const restored = (await routeNativeTeaching('classroom:audio:import', request, 1, true))!.value as any;
+    expect(restored.classroom.scenes[0].actions[0]).toMatchObject({ text: 'Choose', audioId: expect.stringMatching(/^tts-/) });
+    expect(restored.classroom.scenes[0].content.questions[0].answer).toEqual(['B']);
+    await expect(routeNativeTeaching('classroom:audio:import', { ...request, expectedRevision: restored.revision,
+      expectedSourceRevision: restored.revision }, 1, true)).rejects.toThrow('核对题目');
+    await expect(routeNativeTeaching('classroom:audio:preview', { ...request, expectedRevision: restored.revision,
+      expectedSourceRevision: restored.revision }, 1, true)).resolves.toEqual({ value: { bytes, mimeType: 'audio/mpeg' } });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('does not serialize embedded media during teaching reads, routing, edits or save preparation', async () => {
   const { add } = mount(false, [{ cSld: { spTree: [] } }]);
   const audioReads = Array.from({ length: 22 }, () =>
@@ -1568,6 +1694,28 @@ it('saves Quiz title and correct answer edits without invalidating matching spee
   );
   expect(readNativeTeaching()!.pages[0].actions[1].response).toMatchObject({ answerIndices: [1] });
   expect(readNativeTeaching()!.pages[0].actions[0]).toMatchObject({ audioAssetId: 'old', durationMs: 1000 });
+  vi.stubGlobal('crypto', webcrypto);
+  const snapshot = readNativeTeaching()!;
+  replaceNativeTeachingPage({
+    documentId: snapshot.documentId,
+    expectedRevision: snapshot.revision,
+    pageId: 'page',
+    actions: [{ id: 'intro', type: 'speech', text: 'Listen carefully.' }, ...snapshot.pages[0].actions],
+  });
+  const online = (await routeNativeTeaching('assessment-context', {}, 1, true))!.value as any;
+  expect(online.classroom.scenes[0].metadata.assessmentSpeechIds).toEqual({ page: 'reading' });
+  const preview = {
+    projectId: online.projectId,
+    expectedRevision: online.revision,
+    expectedSourceRevision: online.sourceRevision,
+    sceneId: 'page',
+    actionId: 'reading',
+  };
+  await expect(routeNativeTeaching('classroom:audio:preview', preview, 1, true)).resolves.toEqual({
+    value: { bytes, mimeType: 'audio/mpeg' },
+  });
+  await expect(routeNativeTeaching('classroom:audio:preview', { ...preview, sceneId: 'other' }, 1, true)).rejects.toThrow('changed');
+  vi.unstubAllGlobals();
 });
 
 it('saves a checkpoint page-reference correction without changing accepted speech, audio or reference keys', async () => {

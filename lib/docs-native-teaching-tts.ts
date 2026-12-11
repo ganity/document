@@ -81,7 +81,7 @@ export function onlineTeachingTts(api: unknown, save: <T>(write: () => Promise<T
           : 'failed';
     }
   }
-  return async function request(operation: string, args: Record<string, unknown>, pageNumber: number) {
+  async function requestNarration(operation: string, args: Record<string, unknown>, pageNumber: number) {
     const teaching = readNativeTeaching();
     const page = teaching?.pages[pageNumber - 1];
     if (
@@ -171,5 +171,57 @@ export function onlineTeachingTts(api: unknown, save: <T>(write: () => Promise<T
       return result?.value;
     }
     throw new Error('配音任务还没有可用结果。');
+  }
+
+  return async function request(operation: string, args: Record<string, unknown>, pageNumber: number) {
+    if (!operation.startsWith('classroom:tts:')) return requestNarration(operation, args, pageNumber);
+    const teaching = readNativeTeaching();
+    const page = teaching?.pages[pageNumber - 1];
+    if (!teaching || !page || page.locked) throw new Error('课件已更新，请重新打开课堂互动。');
+    if (operation === 'classroom:tts:models') return relay({ operation: 'models' });
+    if (
+      args.projectId !== teaching.documentId ||
+      args.expectedRevision !== teaching.revision ||
+      args.expectedSourceRevision !== teaching.revision ||
+      args.sceneId !== page.pageId
+    )
+      throw new Error('课件已更新，请重新打开课堂互动。');
+    const scope = {
+      ...args,
+      viewId: teaching.documentId + '.' + page.pageId,
+      expectedTeachingRevision: teaching.revision,
+    };
+    if (operation === 'classroom:tts:quote') {
+      const { intentId } = (await requestNarration('tts:prepare', scope, pageNumber)) as { intentId: string };
+      const task = tasks.get(intentId)!;
+      if (task.state !== 'prepared') return { key: task.id, state: task.state };
+      const quote = await requestNarration('tts:quote', { ...scope, intentId }, pageNumber);
+      return { key: task.id, state: task.state, quote };
+    }
+    const task = [...tasks.values()]
+      .reverse()
+      .find(
+        (task) =>
+          task.pageId === page.pageId &&
+          task.actionId === args.actionId &&
+          task.model === args.model &&
+          task.voice === args.voice &&
+          page.actions.some(
+            (action) => action.type === 'speech' && action.id === task.actionId && action.text === task.text,
+          ),
+      );
+    if (!task) return { key: String(args.actionId), state: 'not_submitted' };
+    const key = task.id;
+    if (operation === 'classroom:tts:submit')
+      await requestNarration('tts:submit', { ...scope, intentId: key }, pageNumber);
+    else if (operation === 'classroom:tts:refresh' && task.audio) {
+      await requestNarration('tts:adopt', { ...scope, intentId: key }, pageNumber);
+      return {
+        key,
+        state: 'adopted',
+        view: (await routeNativeTeaching('assessment-context', {}, pageNumber, true))?.value,
+      };
+    }
+    return { key, state: task.state, task: { state: task.state, errorCode: task.errorCode } };
   };
 }

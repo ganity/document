@@ -1,7 +1,7 @@
 import { LanguageCode, loadLocale, setLanguage } from '@ranuts/shared/i18n';
 import { getEditorApi } from './agent-plugin/editor-bridge';
 import { deckwiseEditorBridge } from './deckwise-editor-bridge';
-import { readNativeTeaching } from './deckwise-native-teaching';
+import { loadOnlineTeaching, type OnlineTeachingSeed } from './deckwise-native-teaching';
 import { routeNativeTeaching } from './deckwise-native-teaching-router';
 import { mountDeckwiseTeachingSidebar } from './deckwise-teaching-sidebar';
 import { connectNativeTeachingSave } from './docs-native-teaching-save';
@@ -15,10 +15,19 @@ const writes = new Set([
   'confirm',
   'assessment-write',
   'assessment-insert',
+  'classroom:audio:import',
   'repair-background-region',
   'media:adopt',
   'adopt-audio',
 ]);
+
+type TeachingRpc = {
+  callPRC<T>(
+    request: { type: string; assetId?: string },
+    timeout: number,
+    callback: (timedOut: boolean, reply?: { code: number; data?: T }) => void,
+  ): void;
+};
 
 // This entry runs in the online presentation SDK before binary document import.
 const api = getEditorApi();
@@ -28,7 +37,29 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
   let closed = false;
   async function mount() {
     api?.asc_unregisterCallback?.(readyEvent, ready);
-    const teaching = readNativeTeaching();
+    const rpc = (api as unknown as { CoAuthoringApi?: TeachingRpc }).CoAuthoringApi;
+    function read<T>(assetId?: string): Promise<T | null> {
+      return new Promise((resolve, reject) => {
+        if (!rpc?.callPRC) return reject(new Error('在线教学服务不可用'));
+        rpc.callPRC<T>({ type: 'deckwiseTeachingRead', ...(assetId ? { assetId } : {}) }, 31_000, (timeout, reply) => {
+          if (timeout || reply?.code !== 200) reject(new Error('团队教学内容加载失败，请重新打开课件'));
+          else resolve(reply.data ?? null);
+        });
+      });
+    }
+    const teaching = await loadOnlineTeaching(() => read<OnlineTeachingSeed>(), async (id) => {
+      const audio = await read<{ mime: string; sha256: string; bytesBase64: string }>(id);
+      if (!audio || !['audio/mpeg', 'audio/wav'].includes(audio.mime) ||
+          typeof audio.bytesBase64 !== 'string' || audio.bytesBase64.length > 22_369_624)
+        throw new Error('团队课件音频无效');
+      const bytes = Uint8Array.from(atob(audio.bytesBase64), (c) => c.charCodeAt(0));
+      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+      ).join('');
+      if (!bytes.length || bytes.length > 16 * 1024 * 1024 || sha256 !== audio.sha256)
+        throw new Error('团队课件音频校验失败');
+      return new Blob([bytes], { type: audio.mime });
+    });
     if (!teaching) return;
     const lang = document.documentElement.lang.toLowerCase() || navigator.language.toLowerCase();
     const language = lang.startsWith('zh') ? LanguageCode.ZH : LanguageCode.EN;
@@ -53,8 +84,9 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
         if (type !== 'document:teaching-request' || !id) return;
         const { operation, args, context } = payload;
         void (async () => {
-          if (tts && operation.startsWith('tts:')) return tts(operation, args, context.page ?? 1);
-          if (['tts:models', 'tts:list', 'media:list'].includes(operation)) return [];
+          if (tts && (operation.startsWith('tts:') || operation.startsWith('classroom:tts:')))
+            return tts(operation, args, context.page ?? 1);
+          if (['tts:models', 'tts:list', 'media:list', 'classroom:tts:models'].includes(operation)) return [];
           throw new Error('在线课件尚未接通此教学操作');
         })().then(
           (result) => sidebar?.receive(id, { result }),
@@ -65,7 +97,7 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
       (operation, args, page) => {
         if (operation === 'undo' || operation === 'redo')
           return Promise.reject(new Error('在线编辑请直接修改教学内容。'));
-        if (!writes.has(operation)) return routeNativeTeaching(operation, args, page);
+        if (!writes.has(operation)) return routeNativeTeaching(operation, args, page, true);
         if (!save) return Promise.reject(new Error('教学协作服务不可用，当前为只读。'));
         return save(() => routeNativeTeaching(operation, args, page, true));
       },
@@ -73,7 +105,15 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
     sidebar.setOpen(false);
   }
   function ready() {
-    void mount().catch((error: unknown) => console.error('WiseOffice could not open online teaching', error));
+    void mount().catch((error: unknown) => {
+      if (closed) return;
+      console.error('WiseOffice could not open online teaching', error);
+      const notice = document.createElement('p');
+      notice.setAttribute('role', 'alert');
+      notice.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:10000;background:#fff;color:#98271c;padding:12px';
+      notice.textContent = '团队讲解词加载失败，请关闭后重新打开课件。';
+      document.body.append(notice);
+    });
   }
   api.asc_registerCallback(readyEvent, ready);
   window.addEventListener(
