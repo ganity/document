@@ -454,6 +454,7 @@ export function mountDeckwiseTeachingSidebar(
       return { data: data!, target };
     }
   };
+  let readingRevision: string | undefined;
   const load = async (next: Context, preserveLesson?: LessonRun, retryMediaRead = true) => {
     const samePage = !!view && view.pageNumber === next.page;
     const selectionRefresh = samePage && context?.editGeneration !== next.editGeneration;
@@ -2825,6 +2826,8 @@ export function mountDeckwiseTeachingSidebar(
         }
         const next = deckwiseEditorBridge.getContext(binding);
         const native = hasNativeTeaching() ? readNativeTeaching() : undefined;
+        if (busy && native && readingRevision === native.revision && context && next.page === context.page &&
+            next.editGeneration === context.editGeneration) return;
         if (native && view && next.page === view.pageNumber && native.revision === view.project.teachingRevision) {
           context = next;
           view.teachingObjects = nativeTeachingObjects(next.page ?? 1).map(
@@ -2837,8 +2840,10 @@ export function mountDeckwiseTeachingSidebar(
           next.page !== context.page ||
           next.editGeneration !== context.editGeneration ||
           (native && native.revision !== view?.project.teachingRevision)
-        )
+        ) {
+          readingRevision = native?.revision;
           void load(next);
+        }
       } catch {
         /* The next SDK context event retries after initialization. */
       }

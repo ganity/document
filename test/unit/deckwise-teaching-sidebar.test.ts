@@ -47,6 +47,7 @@ vi.mock('../../lib/agent-plugin/editor-bridge', () => ({
       asc_unregisterCallback: (name: string) => slideshowState.callbacks.delete(name),
     },
 }));
+import * as nativeTeaching from '../../lib/deckwise-native-teaching';
 import { deckwisePageLineage } from '../../lib/deckwise-page-lineage';
 import { mountDeckwiseTeachingSidebar } from '../../lib/deckwise-teaching-sidebar';
 let sidebar: ReturnType<typeof mountDeckwiseTeachingSidebar>;
@@ -1860,4 +1861,36 @@ it('suspends hidden teaching reads and refreshes the current page when reopened'
   await flush();
   expect(calls.slice(count).find((call) => call.operation === 'open')?.context.page).toBe(2);
   expect(doc.querySelector('textarea')!.value).toBe('Page two');
+});
+
+it('keeps one native read through layout events while still following a page switch', async () => {
+  await flush();
+  sidebar.dispose();
+  const has = vi.spyOn(nativeTeaching, 'hasNativeTeaching').mockReturnValue(true);
+  const read = vi.spyOn(nativeTeaching, 'readNativeTeaching').mockReturnValue({
+    revision: 'rev',
+  } as ReturnType<typeof nativeTeaching.readNativeTeaching>);
+  try {
+    const pages: number[] = [];
+    const project = { teachingRevision: 'rev', pages: [1, 2].map(i => ({
+      pageId: 'p' + i, actions: [{ id: 'speech', type: 'speech', text: 'Page ' + i }],
+    })) };
+    sidebar = mountDeckwiseTeachingSidebar(state.context, () => {}, false, async (operation, _args, page) => {
+      if (operation === 'open') {
+        pages.push(page!);
+        if (pages.length === 1) state.refresh();
+        return { value: { viewId: 'v', pageNumber: page, pageId: 'p' + page, project } };
+      }
+      return { value: operation === 'draft:get' ? { draft: null } : [] };
+    });
+    await flush();
+    state.context.page = 2;
+    state.refresh();
+    await flush();
+    expect(pages).toEqual([1, 2]);
+    expect(doc.querySelector('textarea')?.value).toBe('Page 2');
+  } finally {
+    has.mockRestore();
+    read.mockRestore();
+  }
 });
