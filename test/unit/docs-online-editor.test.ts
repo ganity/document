@@ -312,6 +312,16 @@ describe('isolated online editor lifecycle', () => {
     expect(native.destroyEditor).toHaveBeenCalledTimes(1);
   });
 
+  it('accepts the Desktop-bundled Docs API for a pinned local team editor', async () => {
+    const url = 'http://127.0.0.1/online-editor/0d037c5e-10fb-4b42-9c4f-3c75b31ab4cc/office-sdk/web-apps/apps/api/documents/api.js';
+    const run = await launch(undefined, url);
+    expect(run.script!.src).toBe(url);
+    const native = fakeApi(run.frame!);
+    run.script!.dispatchEvent(new Event('load'));
+    (await run.mounted).destroy();
+    expect(native.destroyEditor).toHaveBeenCalledTimes(1);
+  });
+
   it('cleans an aborted load and never creates a late editor', async () => {
     const controller = new AbortController();
     const run = await launch(controller.signal);

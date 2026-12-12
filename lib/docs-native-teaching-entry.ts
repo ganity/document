@@ -86,6 +86,22 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
         void (async () => {
           if (tts && (operation.startsWith('tts:') || operation.startsWith('classroom:tts:')))
             return tts(operation, args, context.page ?? 1);
+          if (operation.startsWith('editor-image:')) {
+            const match = /^\/online-editor\/([a-f0-9-]{36})\/office-sdk\//u.exec(location.pathname);
+            if (!match) throw new Error('团队生图服务不可用，请重新打开课件。');
+            const response = await fetch(`/online-editor/${match[1]}/editor-image`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                operation,
+                args,
+                context: { page: context.page, editGeneration: context.editGeneration },
+              }),
+            });
+            const result = await response.json();
+            if (!response.ok) throw new Error(result.error || '团队图片生成失败');
+            return result.result;
+          }
           if (['tts:models', 'tts:list', 'media:list', 'classroom:tts:models'].includes(operation)) return [];
           throw new Error('在线课件尚未接通此教学操作');
         })().then(
@@ -93,7 +109,7 @@ if (api?.asc_registerCallback && api.asc_unregisterCallback && installSlideSourc
           (error) => sidebar?.receive(id, { error: error instanceof Error ? error.message : String(error) }),
         );
       },
-      false,
+      true,
       (operation, args, page) => {
         if (operation === 'undo' || operation === 'redo')
           return Promise.reject(new Error('在线编辑请直接修改教学内容。'));
