@@ -1,3 +1,4 @@
+import { retimeSpeechCues } from '../../lib/deckwise-speech-focus-timeline';
 import { createHash, webcrypto } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -291,6 +292,50 @@ it('checks native presence without serializing the metadata on every object or s
   expect(readNativeTeaching()?.revision).toBe('revision');
   expect(read).toHaveBeenCalledOnce();
 });
+it('persists added, replaced and removed objects without a slide reorder', () => {
+  const shape = (id: number) => ({ Id: '1_' + id, getUniNvProps: () => ({ cNvPr: { id, name: '' } }) });
+  const tree = [shape(5)];
+  const { parts } = mount(false, [{ cSld: { spTree: tree } }], []);
+  const saved = () => JSON.parse(new DOMParser().parseFromString(parts[0].GetXml(), 'application/xml').documentElement.textContent!);
+  synchronizeNativeTeachingStructure();
+  const original = saved().identity.pages[0].objects[0];
+  expect(original.sourceShapeId).toBe('5');
+  tree[0] = shape(6);
+  synchronizeNativeTeachingStructure();
+  expect(saved().identity.pages[0].objects[0].logicalId).not.toBe(original.logicalId);
+  tree.pop();
+  synchronizeNativeTeachingStructure();
+  expect(saved().identity.pages[0].objects).toEqual([]);
+  const revision = saved().revision;
+  synchronizeNativeTeachingStructure();
+  expect(saved().revision).toBe(revision);
+});
+
+it('copies only references and removes deleted page metadata even for the last assessment', () => {
+  const shape = { sourceId: '4', getUniNvProps: () => ({ cNvPr: { id: 4, name: 'Album' } }) };
+  const slide = { cSld: { spTree: [shape] }, createDuplicate: () => ({ cSld: { spTree: [{ ...shape }] } }) };
+  const slides: any[] = [slide];
+  const { data, parts, add } = mount(false, slides);
+  parts[0].Delete();
+  const root = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
+  root.documentElement.textContent = JSON.stringify({ ...data, assessments: { page: { title: 'page' } },
+    pages: [{ ...data.pages[0], actions: [{ ...data.pages[0].actions[0], text: 'object',
+      visualCues: [{ id: 'focus-speech', atMs: 0, endMs: 1000, effect: { type: 'highlight', elementIds: ['object'] } }] }] }],
+  });
+  add(new XMLSerializer().serializeToString(root));
+  readNativeTeaching();
+  slides.push(slide.createDuplicate());
+  synchronizeNativeTeachingStructure();
+  const copy = readNativeTeaching()!.pages[1].actions[0];
+  expect(copy.text).toBe('object');
+  expect(copy.visualCues).toMatchObject([{ id: 'focus-' + copy.id, effect: { elementIds: [nativeTeachingObjects(2)[0].objectId] } }]);
+  slides.splice(0, 2, { cSld: { spTree: [] } });
+  synchronizeNativeTeachingStructure();
+  const saved = JSON.parse(new DOMParser().parseFromString(parts[0].GetXml(), 'application/xml').documentElement.textContent!);
+  expect(saved.assessments).toEqual({});
+  expect(saved.pages[0].actions).toEqual([]);
+});
+
 it('records an online page reorder in the existing history action', () => {
   const first = { cSld: { spTree: [] } };
   const second = { cSld: { spTree: [] } };
@@ -349,6 +394,42 @@ it('changes one page with CAS and invalidates audio after text changes', () => {
     replaceNativeTeachingPage({ documentId: 'document', expectedRevision: 'revision', pageId: 'page', actions: [] }),
   ).toThrow('revision');
 });
+it('keeps focus after the entrance and only invalidates word marks on a different recording', () => {
+  const word = { kind: 'text', audioAssetId: 'old' };
+  const action = { durationMs: 2000, audioAssetId: 'old', visualCues: [
+    { atMs: 0, endMs: 600, trigger: { kind: 'start' } },
+    { atMs: 600, endMs: 2000, effect: { type: 'spotlight' } },
+    { atMs: 2000, endMs: 2400, trigger: { kind: 'end' } },
+    { atMs: 600, endMs: 900, trigger: word },
+  ] };
+  retimeSpeechCues(action, 2000);
+  expect(word).not.toHaveProperty('stale');
+  action.audioAssetId = 'new';
+  retimeSpeechCues(action, 1000);
+  expect(word).toHaveProperty('stale', true);
+  expect(action.visualCues.map(cue => [cue.atMs, cue.endMs])).toEqual([[0, 600], [600, 1000], [1000, 1400], [600, 900]]);
+});
+it('keeps styled focus through text changes and fits it to the newly verified audio', async () => {
+  vi.stubGlobal('crypto', webcrypto);
+  try {
+    mount();
+    const effect = { type: 'highlight', elementIds: ['object'], color: '#112233' };
+    const edited = replaceNativeTeachingPage({ documentId: 'document', pageId: 'page', expectedRevision: 'revision',
+      actions: [{ id: 'speech', type: 'speech', text: 'Changed', visualCues: [{ id: 'cue', atMs: 200, endMs: 1000, effect }] }],
+    });
+    expect(edited.pages[0].actions[0].audioAssetId).toBeUndefined();
+    const bytes = new TextEncoder().encode('new audio').buffer;
+    const adopted = await adoptNativeTeachingAudio({ documentId: 'document', pageId: 'page', actionId: 'speech',
+      expectedRevision: edited.revision, bytes, mimeType: 'audio/mpeg', assetId: 'updated',
+      durationMs: 500, sha256: createHash('sha256').update(new Uint8Array(bytes)).digest('hex'),
+    });
+    expect(adopted.pages[0].actions[0].visualCues).toEqual([{ id: 'cue', atMs: 100, endMs: 500, effect }]);
+    expect(adopted.pages[0].actions[0].cueDurationMs).toBeUndefined();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it('rejects read-only and locked changes without starting history', async () => {
   const { logic } = mount(true);
   const input = { documentId: 'document', expectedRevision: 'revision', pageId: 'page', actions: [] };
@@ -415,6 +496,7 @@ it.each([false, true])('preserves teaching references through native slide chang
   expect(duplicated.pages[1].actions[0].id).not.toBe('speech');
   expect(nativeTeachingObjects(2)[0].objectId).not.toBe('object');
   if (online) {
+    expect((duplicated.identity as any).pages[1].objects[0].sourceShapeId).toBe('8');
     expect(duplicated.pages[1].pageId).toBe('page-shared-doc-1_3');
     expect(nativeTeachingObjects(2)[0].objectId).toBe('object-shared-doc-1_4');
   }

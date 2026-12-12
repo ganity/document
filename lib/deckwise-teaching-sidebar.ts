@@ -1877,8 +1877,8 @@ export function mountDeckwiseTeachingSidebar(
         delete next[key];
       if (Array.isArray(action.visualCues)) {
         const retained = action.visualCues
-          .filter((cue: AttentionCue) => cue.trigger)
-          .map((cue: AttentionCue) => ({ ...cue, trigger: relocateAnimationTrigger(cue.trigger!, text.value) }));
+          .filter((cue: AttentionCue) => cue.effect)
+          .map((cue: AttentionCue) => cue.trigger ? { ...cue, trigger: relocateAnimationTrigger(cue.trigger, text.value) } : cue);
         if (retained.length) next.visualCues = retained;
       }
       speechSelections.delete(action.id);
