@@ -106,7 +106,8 @@ export type Runtime = {
 };
 let runtime: Promise<Runtime> | undefined;
 export const loadTeachingPreviewRuntime = (): Promise<Runtime> => {
-  const url = new URL('/deckwise-runtime/teaching-preview.mjs?v=5', location.href).href;
+  const base = location.pathname.startsWith('/deckwise-office/') ? '/deckwise-office/client' : '';
+  const url = new URL(base + '/deckwise-runtime/teaching-preview.mjs?v=5', location.href).href;
   return (runtime ??= import(/* @vite-ignore */ url).catch((error) => {
     runtime = undefined;
     throw error;
@@ -251,7 +252,7 @@ export function attentionGeometry(
 export async function createTeachingAttentionPreview(input: {
   doc: Document;
   page: number;
-  sourceSha256: string;
+  sourceSha256?: string;
   objects: PreviewObject[];
   onError(error: Error): void;
   slideshow?: HTMLElement;
@@ -273,7 +274,9 @@ export async function createTeachingAttentionPreview(input: {
     throw new Error(
       `Native preview unavailable: slide=${!!slide}, coordinates=${!!drawing?.ConvertCoordsToCursor3}, viewport=${!!viewport}`,
     );
-  if (deckwisePageLineage.context()?.sourceSha256 !== input.sourceSha256)
+  const sourceMatches = () =>
+    input.sourceSha256 ? deckwisePageLineage.context()?.sourceSha256 === input.sourceSha256 : hasNativeTeaching();
+  if (!sourceMatches())
     throw new Error(
       getLanguage() === 'en'
         ? 'The source slide changed. Save and reopen the presentation to preview the teaching cue.'
@@ -310,7 +313,7 @@ export async function createTeachingAttentionPreview(input: {
         (input.slideshow
           ? !manager?.Mode || manager.DemonstrationDiv !== input.slideshow || manager.SlideNum !== input.page - 1
           : api.getCurrentPage() !== input.page - 1 || api.isSlideShow?.()) ||
-        deckwisePageLineage.context()?.sourceSha256 !== input.sourceSha256
+        !sourceMatches()
       )
         throw new Error(getLanguage() === 'en' ? 'The teaching preview slide changed.' : '教学预览页面已变化');
       const supported = cues.filter((c) => ['highlight', 'spotlight'].includes(c.effect.type));

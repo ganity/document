@@ -151,6 +151,7 @@ export function createTeachingSlideshow(input: {
   page: number;
   timelineStepCount?: number;
   generatedMotions?: boolean;
+  online?: boolean;
   schedule?: SpeechNativeSchedule;
   retained?: { surface: HTMLElement; canvas: HTMLElement };
   onReady(): void;
@@ -465,7 +466,7 @@ export function createTeachingSlideshow(input: {
   for (const event of events) api.asc_registerCallback(event, changed);
   const close = () => {
     try {
-      if (manager.Mode && manager.DemonstrationDiv === canvas) api.EndDemonstration();
+      if (manager.Mode && manager.DemonstrationDiv === canvas) api.EndDemonstration(input.online);
     } finally {
       surface.remove();
     }
@@ -627,7 +628,16 @@ export function createTeachingSlideshow(input: {
   try {
     schedule?.install();
     if (input.retained) api.DemonstrationGoToSlide(input.page - 1);
-    else api.StartDemonstration(canvas.id, input.page - 1);
+    else if (input.online) {
+      // The online toolbar responds to this notification by starting its own slideshow.
+      const notify = api.sync_startDemonstration;
+      api.sync_startDemonstration = () => {};
+      try {
+        api.StartDemonstration(canvas.id, input.page - 1, undefined, true);
+      } finally {
+        api.sync_startDemonstration = notify;
+      }
+    } else api.StartDemonstration(canvas.id, input.page - 1);
     if (!manager.Mode || manager.DemonstrationDiv !== canvas)
       throw new Error(getLanguage() === 'en' ? 'The native slideshow could not start.' : '原生放映未能启动');
     frame = requestAnimationFrame(check);

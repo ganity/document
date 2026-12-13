@@ -20,6 +20,7 @@ import {
   insertNativeTeachingAssessment,
   replaceNativeAssessments,
   assertNativeTeachingAnimations,
+  nativeAnimationSignatures,
   readNativeTeaching,
   replaceNativeTeachingPage,
   replaceNativeTeachingRegion,
@@ -36,12 +37,14 @@ export async function routeNativeTeaching(
   operation: string,
   args: Record<string, unknown>,
   pageNumber: number,
+  online = false,
 ): Promise<{ value: unknown } | undefined> {
   const teaching = readNativeTeaching();
   if (!teaching) return;
   const sourceSha256 = deckwisePageLineage.context()?.sourceSha256 ?? '';
-  for (const current of teaching.pages)
-    for (const action of current.actions) if (action.type === 'native_animation') action.sourceSha256 = sourceSha256;
+  if (sourceSha256)
+    for (const current of teaching.pages)
+      for (const action of current.actions) if (action.type === 'native_animation') action.sourceSha256 = sourceSha256;
   const page = teaching.pages[pageNumber - 1];
   if (!page) throw new Error('Native teaching page is unavailable');
   const identity = teaching.identity as { pages?: Array<{ objects?: Array<{ logicalId: string }> }> } | undefined;
@@ -151,6 +154,9 @@ export async function routeNativeTeaching(
       stage: { id: teaching.documentId, name: String(teaching.title ?? 'Teaching'), createdAt: 0, updatedAt: 0 },
       createdAt: new Date(0).toISOString(),
       scenes: teaching.pages.map((p, index) => {
+        const planned = Array.isArray(generation?.pages)
+          ? generation.pages.find((g) => g?.pageId === p.pageId)
+          : undefined;
         let checkpoint: (typeof p.actions)[number] | undefined = pageRole(p)
           ? (p.actions.find(
               (a) =>
@@ -176,7 +182,7 @@ export async function routeNativeTeaching(
         const reference = checkpoint?.referenceAnswer as any;
         const quiz =
           (teaching.assessments as Record<string, any> | undefined)?.[p.pageId] ??
-          (Array.isArray(generation?.pages) ? generation.pages.find((g) => g?.pageId === p.pageId)?.quiz : undefined) ??
+          planned?.quiz ??
           (checkpoint
             ? {
                 type: 'quiz',
@@ -242,10 +248,37 @@ export async function routeNativeTeaching(
               }
             : quiz;
         const actualContent = discussion ? { type: 'slide', canvas: interaction!.canvas } : content;
+        const questionKey = discussion ? checkpoint!.id : (actualContent as any).type === 'quiz' ? p.pageId : undefined;
+        const spokenQuestion = discussion
+          ? checkpoint!.question
+          : questionKey
+            ? (actualContent as any).questions
+                .map((q: { question: string; options?: { value: string; label: string }[] }) =>
+                  [q.question, ...(q.options ?? []).map((o) => `${o.value}. ${o.label}`)].join('\n'),
+                )
+                .join('\n\n')
+            : undefined;
+        const defaultSpeechId = questionKey && `${questionKey}-question-tts`;
+        const questionOnly =
+          questionKey && !discussion
+            ? (actualContent as any).questions.map((q: { question: string }) => q.question).join('\n\n')
+            : spokenQuestion;
+        const questionReadings = questionKey
+          ? p.actions.filter(
+              (a) =>
+                a.type === 'speech' &&
+                (a.text === spokenQuestion || (a.id === defaultSpeechId && a.text === questionOnly)),
+            )
+          : [];
+        const questionSpeech =
+          questionReadings.find((a) => a.id === defaultSpeechId && a.audioAssetId) ??
+          questionReadings.find((a) => a.audioAssetId) ??
+          questionReadings.find((a) => a.id === defaultSpeechId) ??
+          questionReadings[0];
         return {
           id: p.pageId,
           stageId: teaching.documentId,
-          title: String(checkpoint?.chapterTitle ?? `Page ${index + 1}`),
+          title: String(checkpoint?.chapterTitle ?? planned?.title ?? `Page ${index + 1}`),
           order: index,
           type: (actualContent as any).type,
           content: actualContent,
@@ -256,18 +289,15 @@ export async function routeNativeTeaching(
                 id: a.id,
                 type: 'speech',
                 text: a.text,
-                ...(a.audioAssetId ? { audioId: a.audioAssetId } : {}),
+                ...(a.audioAssetId && (a.id !== defaultSpeechId || questionReadings.includes(a))
+                  ? { audioId: a.audioAssetId }
+                  : {}),
               })),
             ...(interactionAction ? [interactionAction] : []),
           ],
           metadata: {
             ...(interaction?.questionId ? { nativeQuestionElementId: interaction.questionId } : {}),
-            assessmentSpeechIds: Object.fromEntries(
-              (checkpoint ? [discussion ? checkpoint.id : p.pageId] : []).map((id) => [
-                id,
-                p.actions.find((s) => s.type === 'speech')?.id ?? `${id}-question-tts`,
-              ]),
-            ),
+            assessmentSpeechIds: questionKey ? { [questionKey]: questionSpeech?.id ?? defaultSpeechId } : {},
           },
         };
       }),
@@ -355,10 +385,62 @@ export async function routeNativeTeaching(
         }),
       );
     }
-    for (const scene of (args.classroom as any).scenes) {
+    const scenes = structuredClone((args.classroom as any).scenes);
+    for (const scene of scenes) {
       const index = teaching.pages.findIndex((p) => p.pageId === scene.id);
-      if (!(args.changedPageIds as string[]).includes(scene.id) || scene.content.type === 'quiz') continue;
+      if (!(args.changedPageIds as string[]).includes(scene.id)) continue;
       const old = before[index];
+      if (scene.content.type === 'quiz') {
+        if (!online) continue;
+        if (old?.content.type !== 'quiz') throw new Error('Online Quiz page changed');
+        const [previous] = old.content.questions;
+        const [next] = scene.content.questions;
+        if (
+          !previous ||
+          scene.content.questions.length !== 1 ||
+          next.type !== previous.type ||
+          JSON.stringify(next.image) !== JSON.stringify(previous.image) ||
+          JSON.stringify(next.options?.map(({ value, image }: any) => [value, image])) !==
+            JSON.stringify(previous.options?.map(({ value, image }: any) => [value, image]))
+        )
+          throw new Error('题型、选项数量和配图需要在桌面本地编辑后再同步。');
+        // Old question-only recordings are still current when the question itself is unchanged.
+        const previousReading = old.actions.find(
+          (action) =>
+            action.type === 'speech' &&
+            action.id === old.metadata.assessmentSpeechIds[old.id] &&
+            'audioId' in action &&
+            action.text === previous.question,
+        );
+        const reading = scene.actions?.find(
+          (action: any) => action.type === 'speech' && action.id === previousReading?.id,
+        );
+        if (reading && previousReading && 'text' in previousReading && next.question === previous.question)
+          reading.text = previousReading.text;
+        const text = [
+          { suffix: '_title', before: `Quiz · ${old.title}`, after: `Quiz · ${scene.title}` },
+          { suffix: '_q0_question', before: previous.question, after: next.question },
+          ...(previous.options ?? []).map((option: any, position: number) => ({
+            suffix: `_q0_option${position}_label`,
+            before: `${option.value}  ${option.label}`,
+            after: `${option.value}  ${next.options[position].label}`,
+          })),
+        ].filter((entry) => entry.before !== entry.after);
+        if (!text.length) continue;
+        const objects = nativeTeachingObjects(index + 1);
+        const anchors = objects.filter(
+          ({ name, nativeShape }) =>
+            name.endsWith('_q0_question') && readPresentationShapeText(nativeShape).trim() === previous.question.trim(),
+        );
+        if (anchors.length !== 1) throw new Error('题目文本框已修改，请核对 PPT 后重试。');
+        const prefix = anchors[0].name.slice(0, -'_q0_question'.length);
+        for (const { suffix, before, after } of text) {
+          const matches = objects.filter(({ name }) => name === prefix + suffix);
+          if (matches.length !== 1) throw new Error('题目文本框已修改，请核对 PPT 后重试。');
+          changes.push(prepareAssessmentText(index + 1, matches[0].nativeShape, before, after));
+        }
+        continue;
+      }
       for (const action of scene.actions ?? [])
         if (action.type === 'interaction_checkpoint') {
           const previous = old?.actions.find((a) => a?.id === action.id) as Record<string, any> | undefined;
@@ -384,7 +466,7 @@ export async function routeNativeTeaching(
     replaceNativeAssessments({
       documentId: teaching.documentId,
       expectedRevision: teaching.revision,
-      scenes: (args.classroom as any).scenes,
+      scenes,
       changedPageIds: args.changedPageIds as string[],
       ...(changes.length
         ? {
@@ -400,6 +482,86 @@ export async function routeNativeTeaching(
         : {}),
     });
     return routeNativeTeaching('assessment-context', {}, pageNumber);
+  }
+  if (online && ['classroom:audio:preview', 'classroom:audio:import'].includes(operation)) {
+    if (
+      args.projectId !== teaching.documentId ||
+      args.expectedRevision !== teaching.revision ||
+      args.expectedSourceRevision !== teaching.revision ||
+      args.sceneId !== page.pageId
+    )
+      throw new Error('Native assessment changed');
+    const scene = assessment().classroom.scenes[pageNumber - 1];
+    if (operation === 'classroom:audio:import') {
+      if (getReadonlyMode() || page.locked) throw new Error('当前题目为只读。');
+      const actionId = String(args.actionId);
+      const questionKey = Object.keys(scene.metadata.assessmentSpeechIds).find(
+        (key) => scene.metadata.assessmentSpeechIds[key] === actionId,
+      );
+      const bound = page.actions.find((action) => action.id === actionId);
+      const questions = scene.content.type === 'quiz' ? scene.content.questions : [];
+      const checkpoint = scene.actions.find(
+        (action) => action.type === 'interaction_checkpoint' && action.id === questionKey,
+      );
+      const question =
+        questions.length === 1
+          ? questions[0].question
+          : checkpoint && 'question' in checkpoint
+            ? checkpoint.question
+            : undefined;
+      const bytes = args.bytes;
+      const mimeType = args.mimeType;
+      const text = actionId === `${questionKey}-question-tts` || !questions.length ? question : bound?.text;
+      if (
+        !questionKey ||
+        typeof question !== 'string' ||
+        args.question !== question ||
+        !question.trim() ||
+        typeof text !== 'string' ||
+        bound?.audioAssetId ||
+        Object.prototype.toString.call(bytes) !== '[object ArrayBuffer]' ||
+        !(bytes as ArrayBuffer).byteLength ||
+        (bytes as ArrayBuffer).byteLength > 16 * 1024 * 1024 ||
+        (mimeType !== 'audio/mpeg' && mimeType !== 'audio/wav')
+      )
+        throw new Error('请核对题目，并选择 16 MB 以内的 MP3 或 WAV。');
+      const header = new Uint8Array(bytes as ArrayBuffer, 0, Math.min((bytes as ArrayBuffer).byteLength, 12));
+      const tag = String.fromCharCode(...header);
+      const matchesAudio =
+        mimeType === 'audio/wav'
+          ? tag.startsWith('RIFF') && tag.slice(8, 12) === 'WAVE'
+          : tag.startsWith('ID3') || (header[0] === 0xff && (header[1] & 0xe0) === 0xe0);
+      if (!matchesAudio) throw new Error('音频文件与所选格式不符。');
+      const audio = await new OfflineAudioContext(1, 1, 44_100).decodeAudioData((bytes as ArrayBuffer).slice(0));
+      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as ArrayBuffer)), (byte) =>
+        byte.toString(16).padStart(2, '0'),
+      ).join('');
+      await adoptNativeTeachingAudio({
+        bytes: bytes as ArrayBuffer,
+        sha256,
+        mimeType,
+        durationMs: Math.round(audio.duration * 1000),
+        assetId: 'tts-' + sha256,
+        documentId: teaching.documentId,
+        expectedRevision: teaching.revision,
+        pageId: page.pageId,
+        actionId,
+        questionText: text,
+      });
+      return routeNativeTeaching('assessment-context', {}, pageNumber, true);
+    }
+    const speech = scene.actions.find((a) => a.type === 'speech' && a.id === args.actionId && 'audioId' in a);
+    if (!speech || !Object.values(scene.metadata.assessmentSpeechIds).includes(speech.id))
+      throw new Error('Native assessment action has no adopted media');
+    return routeNativeTeaching(
+      'tts:preview',
+      {
+        actionId: speech.id,
+        viewId: teaching.documentId + '.' + page.pageId,
+        expectedTeachingRevision: teaching.revision,
+      },
+      pageNumber,
+    );
   }
   if (operation.startsWith('classroom:')) return { value: { nativeService: true } };
   if (operation === 'notes-context') {
@@ -707,6 +869,46 @@ export async function routeNativeTeaching(
   }
   if (operation === 'write') {
     if (args.viewId !== teaching.documentId + '.' + page.pageId) throw new Error('Native teaching view changed');
+    const actions = structuredClone(args.actions) as Parameters<typeof replaceNativeTeachingPage>[0]['actions'];
+    let verifiedNativeAnimationBindings: Record<string, string> | undefined;
+    if (online && Array.isArray(actions)) {
+      const steps = actions.filter((action) => action?.type === 'native_animation');
+      const saved = page.actions.filter((action) => action.type === 'native_animation');
+      if (
+        steps.length &&
+        !steps.every(
+          (step, index) => step.id === saved[index]?.id && step.stepIndex === index && steps.length === saved.length,
+        )
+      ) {
+        const expected = steps.map((step) => step.expectedAnimation);
+        if (steps.length > 200 || expected.some((signature) => typeof signature !== 'string'))
+          throw new Error('请重新选择本页 PPT 动画后再保存');
+        // The carrier uses a common anchor. Fixed exports re-pin it to the saved package hash.
+        const hash = await crypto.subtle.digest(
+          'SHA-256',
+          new TextEncoder().encode(JSON.stringify([teaching.documentId, page.pageId, expected])),
+        );
+        const anchor = [...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+        const current = nativeAnimationSignatures(pageNumber, true);
+        if (
+          current.length !== steps.length ||
+          steps.some(
+            (step, index) => step.version !== 1 || step.stepIndex !== index || expected[index] !== current[index],
+          )
+        )
+          throw new Error('本页 PPT 动画在绑定后发生变化，请移除草稿中的动画绑定并重新关联');
+        for (const step of steps) {
+          step.sourceSha256 = anchor;
+          delete step.expectedAnimation;
+        }
+        verifiedNativeAnimationBindings = Object.fromEntries(steps.map((step, index) => [step.id, current[index]]));
+      } else {
+        for (const [index, step] of steps.entries()) {
+          step.sourceSha256 = saved[index].sourceSha256;
+          delete step.expectedAnimation;
+        }
+      }
+    }
     const next = replaceNativeTeachingPage(
       {
         documentId: teaching.documentId,
@@ -714,7 +916,8 @@ export async function routeNativeTeaching(
         pageId: page.pageId,
         enrichment: args.enrichment as Parameters<typeof replaceNativeTeachingPage>[0]['enrichment'],
         semantics: args.semantics as Parameters<typeof replaceNativeTeachingPage>[0]['semantics'],
-        actions: args.actions as Parameters<typeof replaceNativeTeachingPage>[0]['actions'],
+        actions,
+        verifiedNativeAnimationBindings,
       },
       true,
     );

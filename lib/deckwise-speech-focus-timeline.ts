@@ -50,3 +50,26 @@ export function sequenceSpeechFocus<T extends TimedCue>(cues: T[]): T[] {
   }
   return cues.flatMap((c) => kept.get(c) ?? []);
 }
+
+// A word mark belongs to one recording. Keep its target but require a new mark.
+export function retimeSpeechCues(action: Record<string, unknown>, durationMs: number) {
+  const previous = Number(action.cueDurationMs ?? action.durationMs);
+  delete action.cueDurationMs;
+  if (!Array.isArray(action.visualCues)) return;
+  const scale = Number.isSafeInteger(previous) && previous > 0 ? durationMs / previous : 1;
+  const intro = action.visualCues.filter((cue) => cue.trigger?.kind === 'start');
+  for (const cue of action.visualCues) {
+    if (cue.trigger?.kind === 'text') {
+      if (cue.trigger.audioAssetId !== action.audioAssetId) cue.trigger.stale = true;
+      continue;
+    }
+    if (cue.trigger?.kind === 'end') {
+      cue.endMs = durationMs + (cue.endMs - cue.atMs);
+      cue.atMs = durationMs;
+    } else if (['spotlight', 'highlight'].includes(cue.effect?.type)) {
+      const after = intro.reduce((end, motion) => (motion.endMs <= cue.atMs ? Math.max(end, motion.endMs) : end), 0);
+      cue.atMs = Math.min(durationMs - 1, Math.max(after, Math.round(cue.atMs * scale)));
+      cue.endMs = Math.max(cue.atMs + 1, Math.min(durationMs, Math.round(cue.endMs * scale)));
+    }
+  }
+}

@@ -3,7 +3,7 @@ import { readPresentationShapeText } from './agent-plugin/slide-text-read';
 import { trackTeachingSlideClipboard, trackTeachingSlideCopy } from './onlyoffice/guards/slide-teaching-copy';
 import { importedSlideShapeId } from './onlyoffice/guards/slide-source-identity';
 import { getEditorApi } from './agent-plugin/editor-bridge';
-import { sequenceSpeechFocus } from './deckwise-speech-focus-timeline';
+import { retimeSpeechCues, sequenceSpeechFocus } from './deckwise-speech-focus-timeline';
 import { prepareNativeTeachingMotions, type SpeechMotionOwners } from './deckwise-native-teaching-motions';
 import { getReadonlyMode } from './onlyoffice/readonly';
 import { markDocumentDirty } from './unsaved-guard';
@@ -42,8 +42,9 @@ function session(): {
   history?: { TurnOff(): void; TurnOn(): void };
 } {
   const api = getEditorApi() as unknown as { WordControl?: { m_oLogicDocument?: Logic } } | null;
-  for (const frame of document.querySelectorAll<HTMLIFrameElement>('iframe')) {
-    const scope = frame.contentWindow as unknown as {
+  const windows = [window, ...Array.from(document.querySelectorAll('iframe'), (frame) => frame.contentWindow)];
+  for (const current of windows) {
+    const scope = current as unknown as {
       editor?: unknown;
       AscBuilder?: { ApiCustomXmlParts?: new (logic: Logic) => Parts };
       AscCommon?: ReturnType<typeof session>['common'];
@@ -164,9 +165,124 @@ function readNativeTeachingCarrier(): NativeTeaching | undefined {
 export function hasNativeTeaching(): boolean {
   return nativeTeachingParts().length > 0;
 }
+export type OnlineTeachingSeed = {
+  project: { teachingRevision: string; pages: Page[] };
+  mapping: {
+    pages: { pageId: string; importPageId: string; objects: { objectId: string; importElementId: string }[] }[];
+  };
+};
+let onlineSeed: { api: unknown; originalRevision: string; value: NativeTeaching } | undefined;
+let onlineAudio: { api: unknown; read: (id: string) => Promise<Blob> } | undefined;
+
+export async function loadOnlineTeaching(
+  loadSeed: () => Promise<OnlineTeachingSeed | null>,
+  readAudio: (id: string) => Promise<Blob>,
+): Promise<NativeTeaching | undefined> {
+  const api = getEditorApi();
+  onlineAudio = { api, read: readAudio };
+  const carrier = readNativeTeachingCarrier();
+  if (!carrier?.generation || !carrier.revision.startsWith('revision-')) return readNativeTeaching();
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(carrier.revision)));
+  const id = Array.from(digest, (byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+    .slice(0, 40);
+  // A subsequent native save keeps the document ID but has its own revision.
+  if (carrier.documentId !== 'native-' + id) return readNativeTeaching();
+  const seed = await loadSeed();
+  if (!seed || api !== getEditorApi() || readNativeTeachingCarrier()?.revision !== carrier.revision)
+    return readNativeTeaching();
+  const { pages, teachingRevision } = seed.project;
+  const identity = carrier.identity as { pages: { pageId: string; objects: ObjectIdentity[] }[] };
+  if (
+    pages.length !== carrier.pages.length ||
+    identity?.pages?.length !== pages.length ||
+    seed.mapping.pages.length !== pages.length ||
+    seed.mapping.pages.some(
+      (page, index) => page.pageId !== pages[index].pageId || page.importPageId !== `page_${index + 1}`,
+    )
+  )
+    throw new Error('团队讲解词与当前课件页不匹配');
+  const pageIds = new Map(carrier.pages.map((page, index) => [page.pageId, pages[index].pageId]));
+  const value: NativeTeaching = {
+    ...carrier,
+    revision: teachingRevision,
+    pages: structuredClone(pages),
+    identity: {
+      ...identity,
+      pages: identity.pages.map((page, index) => {
+        const bindings = seed.mapping.pages[index].objects;
+        const objects = page.objects.map((object, objectIndex) => {
+          const binding =
+            bindings.find((entry) => entry.objectId === object.logicalId) ??
+            // shortcut: Older team mappings use parser positions for flat shapes. Use explicit shape IDs when stored by the team service.
+            (bindings.length === page.objects.length &&
+              bindings.find(
+                (entry) =>
+                  entry.importElementId.match(/^pptx_(?:image|text|shape|line|table|formula)_([1-9]\d*)$/)?.[1] ===
+                  String(objectIndex + 1),
+              ));
+          return binding ? { ...object, logicalId: binding.objectId } : object;
+        });
+        if (new Set(objects.map((object) => object.logicalId)).size !== objects.length)
+          throw new Error('团队讲解词的课件对象映射有冲突');
+        return { pageId: pages[index].pageId, objects };
+      }),
+    },
+  };
+  for (const key of ['assessments', 'checkpointDetails', 'objectSemantics'] as const) {
+    const rows = carrier[key] as Record<string, unknown> | undefined;
+    if (rows) value[key] = Object.fromEntries(Object.entries(rows).map(([id, row]) => [pageIds.get(id) ?? id, row]));
+  }
+  const generation = carrier.generation as { pages?: { pageId: string }[] };
+  if (Array.isArray(generation.pages))
+    value.generation = {
+      ...generation,
+      pages: generation.pages.map((page) => ({ ...page, pageId: pageIds.get(page.pageId) ?? page.pageId })),
+    };
+  // Older desktop saves kept standalone assessments in the PPTX and stored their readings separately.
+  for (const [index, page] of value.pages.entries()) {
+    if (page.actions.some((action) => action.type === 'interaction_checkpoint')) continue;
+    const quiz = (value.assessments as Record<string, { questions?: { question: string }[] }> | undefined)?.[
+      page.pageId
+    ];
+    const planned = generation.pages?.[index] as { teaching?: { pageType?: string } } | undefined;
+    const discussion = ['interactive', 'pbl'].includes(planned?.teaching?.pageType ?? '');
+    if (!discussion && quiz?.questions?.length !== 1) continue;
+    const original = carrier.pages[index].actions.find(
+      (action) =>
+        action.type === 'interaction_checkpoint' &&
+        action.checkpointKind === 'chapter_summary' &&
+        (discussion
+          ? typeof action.question === 'string' && !!action.question.trim()
+          : action.question === quiz?.questions?.[0].question) &&
+        !page.actions.some((current) => current.id === action.id),
+    );
+    if (!original) continue;
+    const checkpoint = structuredClone(original);
+    const context = checkpoint.context as { sourceSceneIds?: string[] } | undefined;
+    if (context?.sourceSceneIds) context.sourceSceneIds = context.sourceSceneIds.map((id) => pageIds.get(id) ?? id);
+    if (typeof checkpoint.chapterId === 'string')
+      checkpoint.chapterId = pageIds.get(checkpoint.chapterId) ?? checkpoint.chapterId;
+    page.actions.push(checkpoint);
+  }
+  onlineSeed = { api, originalRevision: carrier.revision, value };
+  live = undefined;
+  return readNativeTeaching();
+}
+
+function teachingBase(carrier: NativeTeaching): NativeTeaching {
+  const seed = onlineSeed;
+  return seed &&
+    seed.api === getEditorApi() &&
+    seed.originalRevision === carrier.revision &&
+    seed.value.documentId === carrier.documentId
+    ? seed.value
+    : carrier;
+}
+
 export function readNativeTeaching(): NativeTeaching | undefined {
   const carrier = readNativeTeachingCarrier();
-  return carrier ? projectNativeTeaching(carrier) : undefined;
+  return carrier ? projectNativeTeaching(teachingBase(carrier)) : undefined;
 }
 
 /** A single native action replaces the carrier; native keyboard undo sees the same change. */
@@ -176,6 +292,7 @@ export function replaceNativeTeachingPage(
     expectedRevision: string;
     pageId: string;
     actions: Action[];
+    verifiedNativeAnimationBindings?: Record<string, string>;
     enrichment?: CoursewareEnrichment;
     semantics?: Array<{ objectId: string; role: string; aliases: string[]; text: string; teachingTarget: boolean }>;
     assessment?: { quiz?: unknown; changes: Array<{ apply(): void; restore(): void }> };
@@ -196,6 +313,11 @@ export function replaceNativeTeachingPage(
   )
     throw new Error('Invalid teaching actions');
   const next: NativeTeaching = { ...current, pages: structuredClone(current.pages), media: [...current.media] };
+  if (input.verifiedNativeAnimationBindings)
+    next.nativeAnimationBindings = {
+      ...(current.nativeAnimationBindings as Record<string, string> | undefined),
+      ...input.verifiedNativeAnimationBindings,
+    };
   if (input.enrichment !== undefined) {
     if (!isCoursewareEnrichment(input.enrichment)) throw new Error('Unsupported or invalid teaching enrichment');
     if (
@@ -217,6 +339,8 @@ export function replaceNativeTeachingPage(
   for (const action of actions) {
     const previous = page.actions.find((a) => a.id === action.id);
     if (action.type === 'speech' && previous?.text !== action.text) {
+      if (Array.isArray(action.visualCues) && action.visualCues.length && previous?.durationMs)
+        action.cueDurationMs = previous.durationMs;
       delete action.audioAssetId;
       delete action.durationMs;
       if (Array.isArray(action.visualCues))
@@ -280,7 +404,7 @@ export function replaceNativeTeachingPage(
       ...((current.assessments ?? {}) as object),
       [input.pageId]: structuredClone(input.assessment.quiz),
     };
-  return commitNativeTeaching(next, true, undefined, () => {
+  return commitNativeTeaching(next, 'edit', undefined, () => {
     const timing = prepareNativeTeachingMotions(
       current.pages.findIndex((p) => p.pageId === input.pageId) + 1,
       actions,
@@ -408,7 +532,7 @@ export function replaceNativeTeachingRegion(input: {
     (id) => (id === objectId ? nativeShape : nativeTeachingTarget(id)),
     pageMotionOwners(next, input.pageId),
   );
-  return commitNativeTeaching(next, true, undefined, () => ({
+  return commitNativeTeaching(next, 'edit', undefined, () => ({
     apply() {
       input.change.apply();
       live!.objects.set(nativeShape, { logicalId: objectId, sourceObjectName: objectId, type: 'image' });
@@ -486,7 +610,7 @@ export function insertNativeTeachingAssessment(input: {
   });
   if (input.quiz)
     next.assessments = { ...((current.assessments ?? {}) as object), [input.pageId]: structuredClone(input.quiz) };
-  return commitNativeTeaching(next, true, undefined, () => ({
+  return commitNativeTeaching(next, 'edit', undefined, () => ({
     apply() {
       const slide = input.change.apply();
       if (!live) throw new Error('Native page identity is unavailable');
@@ -507,16 +631,26 @@ export function insertNativeTeachingAssessment(input: {
   }));
 }
 
-function nativeAnimationSignature(pageNumber: number, stepIndex: number): string {
+export function nativeAnimationSignatures(pageNumber: number, online = false): string[] {
   const api = getEditorApi() as any;
   const slide = api?.WordControl?.m_oLogicDocument?.Slides?.[pageNumber - 1];
-  const effect = slide?.timing?.getAllAnimEffects?.()[stepIndex];
-  if (!effect) throw new Error('Native teaching animation is missing; bind the current animations again');
-  const target = slideShapes(slide).find((shape) => (shape as any).Id === effect.getObjectId?.());
+  const effects: any[] = slide?.timing?.getAllAnimEffects?.() ?? [];
+  if (online && effects.some((effect) => effect.cTn?.nodeType !== 2 || effect.asc_getDelay?.() !== 0))
+    throw new Error('整页绑定支持逐个点击触发的动画。请保留当前动画，或在讲解段中单独关联支持的动画。');
+  return effects.map((effect) => nativeAnimationSignature(slide, effect, online));
+}
+
+function nativeAnimationSignature(slide: any, effect: any, online: boolean): string {
+  const shapes = slideShapes(slide);
+  const target = shapes.find((shape) => (shape as any).Id === effect.getObjectId?.());
   const object = target && live?.objects.get(target);
   if (!object) throw new Error('Native teaching animation target is unavailable');
+  const name = target.getUniNvProps?.()?.cNvPr?.name;
+  if (online && (!name || shapes.filter((shape) => shape.getUniNvProps?.()?.cNvPr?.name === name).length !== 1))
+    throw new Error('动画对象需要唯一名称，请在 PPT 中核对动画目标后重新关联');
   return JSON.stringify([
-    object.logicalId,
+    // Document Server may renumber shape IDs when saving. The unique PPT shape name survives.
+    online ? ['ooxml-name', name] : object.logicalId,
     effect.cTn?.presetClass,
     effect.cTn?.presetID,
     effect.cTn?.presetSubtype,
@@ -535,9 +669,16 @@ export function assertNativeTeachingAnimations(pageNumber: number): void {
   const page = teaching.pages[pageNumber - 1];
   const bindings = teaching.nativeAnimationBindings as Record<string, string> | undefined;
   const actions = page?.actions.filter((action) => action.type === 'native_animation') ?? [];
-  for (const action of actions)
-    if (!bindings || bindings[action.id] !== nativeAnimationSignature(pageNumber, Number(action.stepIndex)))
-      throw new Error('PPT 动画顺序或属性已变化，请移除动画绑定后重新关联');
+  if (!actions.length) return;
+  const online = actions.some((action) => bindings?.[action.id]?.startsWith('[["ooxml-name",'));
+  const current = nativeAnimationSignatures(pageNumber, online);
+  if (
+    actions.length !== current.length ||
+    actions.some(
+      (action, index) => action.stepIndex !== index || !bindings?.[action.id] || bindings[action.id] !== current[index],
+    )
+  )
+    throw new Error('PPT 动画顺序或属性已变化，请移除动画绑定后重新关联');
 }
 
 /** Assessment editor writes share the carrier CAS and native Undo transaction. */
@@ -645,10 +786,10 @@ export function replaceNativeAssessments(input: {
     const newQuestion = page.actions.find((a) => a.id === oldQuestion?.id);
     const oldResponse = oldQuestion?.response as Record<string, unknown> | undefined;
     const newResponse = newQuestion?.response as Record<string, unknown> | undefined;
-    // Object key order can change across JSON readers without changing the question or its audio.
+    // Grading changes do not affect the read-aloud text.
     if (
-      JSON.stringify([oldQuestion?.question, oldResponse?.kind, oldResponse?.options, oldResponse?.answerIndices]) !==
-      JSON.stringify([newQuestion?.question, newResponse?.kind, newResponse?.options, newResponse?.answerIndices])
+      JSON.stringify([oldQuestion?.question, oldResponse?.options]) !==
+      JSON.stringify([newQuestion?.question, newResponse?.options])
     ) {
       const reading = [q.question, ...(q.options ?? []).map((o: any) => `${o.value}. ${o.label}`)].join('\n');
       page.actions = page.actions.map((a) => {
@@ -672,7 +813,7 @@ export function replaceNativeAssessments(input: {
     page.reviewState = 'review';
   });
   next.assessments = assessments;
-  return commitNativeTeaching(next, true, undefined, input.change ? () => input.change! : undefined);
+  return commitNativeTeaching(next, 'edit', undefined, input.change ? () => input.change! : undefined);
 }
 
 function pageMotionOwners(next: NativeTeaching, pageId: string) {
@@ -688,7 +829,7 @@ function pageMotionOwners(next: NativeTeaching, pageId: string) {
 
 function commitNativeTeaching(
   next: NativeTeaching,
-  revise = true,
+  mode: 'edit' | 'export' | 'structure' = 'edit',
   mediaXml?: string,
   prepareTiming?: () => { apply(): void; restore(): void } | undefined,
 ): NativeTeaching {
@@ -696,9 +837,14 @@ function commitNativeTeaching(
   const bindings = (next.nativeAnimationBindings ?? {}) as Record<string, string>;
   const active: Record<string, string> = {};
   next.pages.forEach((page, index) => {
-    for (const action of page.actions)
-      if (action.type === 'native_animation')
-        active[action.id] = bindings[action.id] ?? nativeAnimationSignature(index + 1, Number(action.stepIndex));
+    let signatures: string[] | undefined;
+    for (const action of page.actions) {
+      if (action.type !== 'native_animation') continue;
+      const signature =
+        bindings[action.id] ?? (signatures ??= nativeAnimationSignatures(index + 1))[Number(action.stepIndex)];
+      if (!signature) throw new Error('Native teaching animation is missing; bind the current animations again');
+      active[action.id] = signature;
+    }
   });
   next.nativeAnimationBindings = active;
   // The saved action union retains one source anchor; live views and fixed snapshots
@@ -706,18 +852,19 @@ function commitNativeTeaching(
   const motions = next.pages.flatMap((page) => page.actions).filter((action) => action.type === 'native_animation');
   const anchor = motions[0]?.sourceSha256;
   for (const motion of motions) motion.sourceSha256 = anchor;
-  if (revise) next.revision = crypto.randomUUID();
+  if (mode !== 'export') next.revision = crypto.randomUUID();
   const { parts, logic, description, history } = session();
   const previous = parts.GetByNamespace(NATIVE_TEACHING_NAMESPACE).filter((p) => decode(p));
   const before = previous.map((part) => part.GetXml());
-  const carrierRoot = revise ? undefined : previous[0]?.GetNodes('/teaching')[0];
-  if (!revise && !carrierRoot) throw new Error('Missing native teaching XML root');
+  const carrierRoot = mode !== 'export' ? undefined : previous[0]?.GetNodes('/teaching')[0];
+  if (mode === 'export' && !carrierRoot) throw new Error('Missing native teaching XML root');
   const added: Part[] = [];
   const timingChange = prepareTiming?.();
   // Export identity is derived metadata, so saving must not add an extra Undo step.
-  if (revise) logic.StartAction(description);
-  else history?.TurnOff();
+  if (mode === 'edit') logic.StartAction(description);
+  if (mode === 'export') history?.TurnOff();
   try {
+    timingChange?.apply();
     const xml = document.implementation.createDocument(NATIVE_TEACHING_NAMESPACE, 'teaching');
     xml.documentElement.textContent = JSON.stringify(next);
     const encoded = new XMLSerializer().serializeToString(xml);
@@ -729,7 +876,6 @@ function commitNativeTeaching(
       added.push(parts.Add(encoded));
       previous.forEach((p) => p.Delete());
     }
-    timingChange?.apply();
   } catch (cause) {
     // A failed compound write must retain the old carrier and cannot strand audio.
     const recoveryErrors: unknown[] = [];
@@ -752,10 +898,10 @@ function commitNativeTeaching(
       throw new AggregateError([cause, ...recoveryErrors], 'Native teaching write and rollback failed');
     throw cause;
   } finally {
-    if (revise) logic.FinalizeAction();
-    else history?.TurnOn();
+    if (mode === 'edit') logic.FinalizeAction();
+    if (mode === 'export') history?.TurnOn();
   }
-  if (revise) {
+  if (mode === 'edit') {
     markDocumentDirty();
     window.dispatchEvent(new Event('deckwise-native-teaching-changed'));
   }
@@ -765,6 +911,15 @@ function commitNativeTeaching(
 export async function nativeTeachingAudio(assetId: string): Promise<Blob> {
   const teaching = readNativeTeaching();
   const media = teaching?.media.filter((m) => m.id === assetId);
+  const remote = onlineAudio;
+  if (
+    !media?.length &&
+    remote &&
+    remote.api === getEditorApi() &&
+    /^[a-f0-9-]{36}$/.test(assetId) &&
+    teaching?.pages.some((page) => page.actions.some((action) => action.audioAssetId === assetId))
+  )
+    return remote.read(assetId);
   if (!media || media.length !== 1) throw new Error('Native teaching audio missing');
   let item = media[0];
   if (item.data === undefined) {
@@ -870,6 +1025,7 @@ export async function adoptNativeTeachingAudio(input: {
   bytes: ArrayBuffer;
   durationMs: number;
   kind?: 'music' | 'video';
+  questionText?: string;
 }) {
   if (getReadonlyMode()) throw new Error('Teaching is read-only');
   if (
@@ -898,6 +1054,20 @@ export async function adoptNativeTeachingAudio(input: {
   const next = { ...current, pages: structuredClone(current.pages), media: [...current.media] };
   const page = next.pages.find((p) => p.pageId === input.pageId);
   let action = page?.actions.find((a) => a.id === input.actionId);
+  if (page && !page.locked && input.questionText !== undefined) {
+    if (action && (action.type !== 'speech' || action.audioAssetId))
+      throw new Error('题目语音已变化，请重新打开课件。');
+    if (!action) {
+      if (!/^[\w.-]{1,128}$/.test(input.actionId) || page.actions.length >= 1000)
+        throw new Error('Invalid native media action');
+      action = { id: input.actionId, type: 'speech', text: input.questionText };
+      page.actions.unshift(action);
+    } else if (action.text !== input.questionText) {
+      action.text = input.questionText;
+      delete action.visualCues;
+      delete action.attention;
+    }
+  }
   if (
     page &&
     !page.locked &&
@@ -934,6 +1104,7 @@ export async function adoptNativeTeachingAudio(input: {
     existing?.data ? { ...asset, data: existing.data } : asset,
   ];
   action[action.type === 'video_clip' ? 'videoAssetId' : 'audioAssetId'] = asset.id;
+  if (action.type === 'speech') retimeSpeechCues(action, input.durationMs);
   action.durationMs = input.durationMs;
   resolveNativeSpeechAttention(current, input.pageId, action, input.durationMs);
   const part = document.implementation.createDocument(NATIVE_MEDIA_NAMESPACE, 'media');
@@ -949,7 +1120,12 @@ export async function adoptNativeTeachingAudio(input: {
             pageMotionOwners(next, input.pageId),
           )
       : undefined;
-  return commitNativeTeaching(next, true, existing ? undefined : new XMLSerializer().serializeToString(part), motions);
+  return commitNativeTeaching(
+    next,
+    'edit',
+    existing ? undefined : new XMLSerializer().serializeToString(part),
+    motions,
+  );
 }
 
 export function setNativeTeachingLock(input: {
@@ -975,11 +1151,12 @@ export function setNativeTeachingLock(input: {
 }
 
 type LiveShape = {
+  Id?: string;
   spTree?: LiveShape[];
   getUniNvProps?(): { cNvPr?: { id?: number | string; name?: string } };
   group?: unknown;
 };
-type LiveSlide = { cSld?: { spTree?: LiveShape[] }; createDuplicate?: (...args: unknown[]) => LiveSlide };
+type LiveSlide = { Id?: string; cSld?: { spTree?: LiveShape[] }; createDuplicate?: (...args: unknown[]) => LiveSlide };
 type ObjectIdentity = { logicalId: string; sourceShapeId?: string; sourceObjectName?: string; type?: string };
 function slideShapes(slide: LiveSlide): LiveShape[] {
   const visit = (shapes: LiveShape[]): LiveShape[] => shapes.flatMap((shape) => [shape, ...visit(shape.spTree ?? [])]);
@@ -1005,9 +1182,18 @@ let live:
 
 /** Native object references keep identities stable through reorder, rename, undo and duplication. */
 function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
-  const api = getEditorApi() as unknown as { WordControl?: { m_oLogicDocument?: { Slides?: LiveSlide[] } } };
+  const api = getEditorApi() as unknown as {
+    WordControl?: { m_oLogicDocument?: { Slides?: LiveSlide[] } };
+    CoAuthoringApi?: { getDocId?(): string | undefined };
+  };
   const slides = api?.WordControl?.m_oLogicDocument?.Slides;
   if (!Array.isArray(slides)) return structuredClone(source);
+  const onlineKey = api.CoAuthoringApi?.getDocId?.();
+  // SDK edit IDs are shared by collaborators and can repeat in a new Document Server session.
+  const newId = (kind: 'page' | 'object', id?: string) =>
+    onlineKey && /^[\w.-]{1,96}$/.test(onlineKey) && id && /^\d{1,12}_\d{1,12}$/.test(id)
+      ? `${kind}-${onlineKey}-${id}`
+      : crypto.randomUUID();
   const identity = source.identity as { pages?: Array<{ pageId?: string; objects?: ObjectIdentity[] }> } | undefined;
   if (!live || live.api !== api || live.documentId !== source.documentId) {
     live = {
@@ -1020,11 +1206,25 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
     slides.forEach((slide, index) => {
       const page = source.pages[index];
       if (page) live!.pages.set(slide, page.pageId);
-      for (const shape of slideShapes(slide)) {
-        const id = importedSlideShapeId(shape);
+      const stored = identity?.pages?.[index]?.objects ?? [];
+      const shapes = slideShapes(slide).map((shape) => ({
+        shape,
+        id: importedSlideShapeId(shape),
+        name: shape.getUniNvProps?.()?.cNvPr?.name,
+      }));
+      for (const { shape, id, name } of shapes) {
+        const exact = stored.filter(
+          (object) =>
+            id !== undefined &&
+            object.sourceShapeId === id &&
+            (!object.sourceObjectName || !name || object.sourceObjectName === name),
+        );
+        // Document Server may renumber shapes on save. Recover only a unique name on the same slide.
         const matches =
-          identity?.pages?.[index]?.objects?.filter((o) => id !== undefined && o.sourceShapeId === id) ?? [];
-        if (matches.length === 1) live!.objects.set(shape, structuredClone(matches[0]));
+          exact.length || !name || shapes.filter((candidate) => candidate.name === name).length !== 1
+            ? exact
+            : stored.filter((object) => object.sourceObjectName === name);
+        if (matches.length === 1) live!.objects.set(shape, { ...matches[0], sourceShapeId: id });
       }
     });
   }
@@ -1068,7 +1268,7 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
       const objects = slideShapes(slide).map((shape) => state.objects.get(shape));
       return (copy: LiveSlide) => {
         if (live !== state) return;
-        copyTeachingToSlide(state, seed, objects, copy);
+        copyTeachingToSlide(state, seed, objects, copy, newId);
         trackTeachingSlideCopy(copy, (duplicate) => capture([copy])?.[0](duplicate));
       };
     });
@@ -1079,12 +1279,12 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
     semantics: Record<string, unknown> = {},
     checkpointDetails: Record<string, unknown> = {};
   const bindings = { ...(source.nativeAnimationBindings as Record<string, string> | undefined) };
-  const owners = { ...(source.speechMotionOwners as Record<string, SpeechMotionOwners> | undefined) };
+  const owners: Record<string, SpeechMotionOwners> = {};
   const identities: Array<{ pageId: string; objects: ObjectIdentity[] }> = [];
   slides.forEach((slide) => {
     let pageId = live!.pages.get(slide);
     if (!pageId) {
-      pageId = crypto.randomUUID();
+      pageId = newId('page', slide.Id);
       live!.pages.set(slide, pageId);
     }
     const saved = source.pages.find((p) => p.pageId === pageId);
@@ -1100,25 +1300,35 @@ function projectNativeTeaching(source: NativeTeaching): NativeTeaching {
     if (meaning) semantics[pageId] = meaning;
     if (details) checkpointDetails[pageId] = details;
     if (seed) Object.assign(bindings, seed.bindings);
-    if (seed?.owners) owners[pageId] = structuredClone(seed.owners);
-    const objects = slideShapes(slide).map((shape) => {
+    const owner =
+      (source.speechMotionOwners as Record<string, SpeechMotionOwners> | undefined)?.[pageId] ?? seed?.owners;
+    if (owner) owners[pageId] = structuredClone(owner);
+    const shapes = slideShapes(slide);
+    const ids = new Set(shapes.map((shape) => live!.objects.get(shape)?.sourceShapeId));
+    const objects = shapes.map((shape) => {
       let object = live!.objects.get(shape);
       if (!object) {
-        object = { logicalId: crypto.randomUUID(), type: 'shape' };
+        object = { logicalId: newId('object', shape.Id), type: 'shape' };
         live!.objects.set(shape, object);
       }
-      return { ...object, sourceObjectName: shape.getUniNvProps?.()?.cNvPr?.name ?? object.logicalId };
+      const props = shape.getUniNvProps?.()?.cNvPr;
+      const id = String(props?.id ?? '');
+      if (!object.sourceShapeId && /^\d{1,10}$/.test(id) && !ids.has(id)) {
+        object.sourceShapeId = id;
+        ids.add(id);
+      }
+      return { ...object, sourceObjectName: props?.name ?? '' };
     });
     identities.push({ pageId, objects });
     trackTeachingSlideCopy(slide, (duplicate) => {
       if (live === state) capture([slide])?.[0](duplicate);
     });
   });
-  if (Object.keys(assessments).length) next.assessments = assessments;
-  if (Object.keys(semantics).length) next.objectSemantics = semantics;
-  if (Object.keys(checkpointDetails).length) next.checkpointDetails = checkpointDetails;
   if (Object.keys(bindings).length) next.nativeAnimationBindings = bindings;
-  if (Object.keys(owners).length) next.speechMotionOwners = owners;
+  if (source.speechMotionOwners || Object.keys(owners).length) next.speechMotionOwners = owners;
+  if (source.assessments || Object.keys(assessments).length) next.assessments = assessments;
+  if (source.objectSemantics || Object.keys(semantics).length) next.objectSemantics = semantics;
+  if (source.checkpointDetails || Object.keys(checkpointDetails).length) next.checkpointDetails = checkpointDetails;
   next.identity = { ...identity, pages: identities };
   // Media bytes stay shared and immutable; cloning them on every selection would block the UI.
   return next;
@@ -1146,17 +1356,20 @@ function copyTeachingToSlide(
   seed: CopySeed,
   objects: Array<ObjectIdentity | undefined>,
   copy: LiveSlide,
+  allocate: (kind: 'page' | 'object', id?: string) => string,
 ) {
   const remap = new Map<string, string>();
   const newId = (id: string) => {
     if (!remap.has(id)) remap.set(id, crypto.randomUUID());
     return remap.get(id)!;
   };
-  const pageId = newId(seed.page.pageId);
+  const pageId = allocate('page', copy.Id);
+  remap.set(seed.page.pageId, pageId);
   const destinations = slideShapes(copy);
   objects.forEach((previous, index) => {
     if (!previous) return;
-    const logicalId = newId(previous.logicalId);
+    const logicalId = allocate('object', destinations.length === objects.length ? destinations[index].Id : undefined);
+    remap.set(previous.logicalId, logicalId);
     if (destinations.length === objects.length)
       state.objects.set(destinations[index], { ...previous, logicalId, sourceShapeId: undefined });
   });
@@ -1198,7 +1411,8 @@ function copyTeachingToSlide(
     bindings[copiedId] = '';
     try {
       const [target, ...effect] = JSON.parse(signature);
-      if (destinations.length === objects.length && remap.has(target))
+      if (Array.isArray(target) && target[0] === 'ooxml-name') bindings[copiedId] = signature;
+      else if (destinations.length === objects.length && remap.has(target))
         bindings[copiedId] = JSON.stringify([remap.get(target), ...effect]);
     } catch {
       // Validation will ask the user to rebind a missing or invalid source animation.
@@ -1280,7 +1494,38 @@ export function prepareNativeTeachingSave(): void {
     }));
   });
   const current = readNativeTeachingCarrier();
-  if (JSON.stringify(current) !== JSON.stringify(teaching)) commitNativeTeaching(teaching, false);
+  if (JSON.stringify(current) !== JSON.stringify(teaching)) commitNativeTeaching(teaching, 'export');
+}
+
+export function synchronizeNativeTeachingStructure(): void {
+  const carrier = readNativeTeachingCarrier();
+  if (!carrier) return;
+  const current = teachingBase(carrier);
+  const teaching = projectNativeTeaching(current);
+  const saved = current.identity as { pages?: Array<{ objects: ObjectIdentity[] }> } | undefined;
+  const projected = teaching.identity as typeof saved;
+  // Document Server can renumber shapes at export, so keep names current for bound objects.
+  const objectsChanged = projected?.pages?.some((page, index) => {
+    const previous = saved?.pages?.[index]?.objects ?? [];
+    if (page.objects.length !== previous.length) return true;
+    const currentObjects = new Map(page.objects.map((object) => [object.logicalId, object]));
+    return previous.some((object) => {
+      const updated = currentObjects.get(object.logicalId);
+      return (
+        !updated ||
+        updated.sourceObjectName !== object.sourceObjectName ||
+        updated.sourceShapeId !== object.sourceShapeId
+      );
+    });
+  });
+  if (
+    current !== carrier ||
+    teaching.pages.length !== current.pages.length ||
+    teaching.pages.some((page, index) => page.pageId !== current.pages[index].pageId) ||
+    objectsChanged
+  ) {
+    commitNativeTeaching(teaching, 'structure');
+  }
 }
 
 /** New-format activation reads notes already loaded in Office; it never opens a parser job or legacy database. */

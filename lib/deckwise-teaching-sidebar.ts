@@ -1,5 +1,5 @@
 import { createDeckwiseImageTools, editorImageStyles } from './deckwise-editor-image-tools';
-import { assertNativeTeachingAnimations } from './deckwise-native-teaching';
+import { assertNativeTeachingAnimations, nativeAnimationSignatures } from './deckwise-native-teaching';
 import {
   hasNativeTeaching,
   nativeTeachingAudio,
@@ -32,7 +32,7 @@ import { getReadonlyMode } from './onlyoffice/readonly';
 import { createSidebarEntry } from './agent-plugin/ui/sidebar-entry';
 import { mountPanelContext } from './agent-plugin/ui/panel-context';
 import { deckwiseEditorBridge } from './deckwise-editor-bridge';
-import { getEditorApi } from './agent-plugin/editor-bridge';
+import { findEditorWindow, getEditorApi } from './agent-plugin/editor-bridge';
 import { deckwisePageLineage } from './deckwise-page-lineage';
 import { integrateGeneratedNativeMotions, nativeSpeechMotionSteps } from './deckwise-teaching-native-motion';
 import { createTeachingSlideshow, inspectTeachingAnimations } from './deckwise-teaching-slideshow';
@@ -61,6 +61,7 @@ type View = {
     sourceObjectName?: string;
   }>;
   viewId: string;
+  readOnly?: boolean;
   pageId: string;
   pageNumber: number;
   project: {
@@ -99,6 +100,7 @@ export function mountDeckwiseTeachingSidebar(
   binding: any,
   send: (type: string, payload: any, id?: string) => void,
   editorImages = false,
+  route = routeNativeTeaching,
 ) {
   let imageTools: ReturnType<typeof createDeckwiseImageTools> | undefined;
   let lifecycle: ReturnType<typeof mountPanelContext> | undefined;
@@ -153,6 +155,7 @@ export function mountDeckwiseTeachingSidebar(
   let timelineRun = 0;
   let previewRequest = 0;
   let restoreFocus: (() => void) | undefined;
+  let refreshAfterAction = false;
   let lesson: LessonRun | null = null;
   let teachingSlideshow: ReturnType<typeof createTeachingSlideshow> | null = null;
   let startingSlideshow = false;
@@ -253,6 +256,7 @@ export function mountDeckwiseTeachingSidebar(
   };
   const pending = new Map<string, Pending>();
   const localDrafts = new Map<string, { actions: Action[]; baseline: string }>();
+  const onlineNative = route !== routeNativeTeaching;
   let stopNativeClicks: (() => void) | undefined;
   const page = () => view?.project.pages.find((entry) => entry.pageId === view?.pageId);
   const samePageOrder = (pages: View['project']['pages']) => {
@@ -262,11 +266,12 @@ export function mountDeckwiseTeachingSidebar(
   const needsQuestion = (entry: NonNullable<ReturnType<typeof page>>) =>
     !!entry.manualAssessment && !entry.actions.some((action) => action.id === entry.manualAssessment?.id);
   const changed = () => JSON.stringify(actions) !== baseline;
-  const editable = () => !!view && !page()?.locked && !busy && !draftError && !lesson;
+  const editable = () =>
+    !!view && !view.readOnly && !context?.readOnly && !page()?.locked && !busy && !draftError && !lesson;
   const request = async (operation: string, args: any = {}, target = context): Promise<any> => {
     if (!target || disposed) throw new Error('Teaching context is unavailable');
     if (hasNativeTeaching() && !operation.startsWith('editor-image:')) {
-      const native = await routeNativeTeaching(operation, args, target.page ?? 1);
+      const native = await route(operation, args, target.page ?? 1);
       if (native && !(native.value as { nativeService?: boolean })?.nativeService) return native.value;
     }
     return new Promise<any>((resolve, reject) => {
@@ -369,6 +374,10 @@ export function mountDeckwiseTeachingSidebar(
       restoreFocus?.();
       restoreFocus = undefined;
       if (token === epoch) renderControls();
+      if (refreshAfterAction) {
+        refreshAfterAction = false;
+        queueMicrotask(() => lifecycle?.update());
+      }
     }
   };
   function renderPreviewControls() {
@@ -427,7 +436,7 @@ export function mountDeckwiseTeachingSidebar(
     renderPreviewControls();
     panel?.querySelectorAll<HTMLButtonElement>('[data-teaching-history]').forEach((node) => {
       const entries = node.dataset.teachingHistory === 'undo' ? undoActions : redoActions;
-      node.disabled = !editable() || running || (!hasNativeTeaching() && !entries.length);
+      node.disabled = !editable() || running || ((!hasNativeTeaching() || onlineNative) && !entries.length);
     });
     panel?.querySelectorAll<HTMLButtonElement>('[data-adopt-media]').forEach((node) => {
       const select = panel?.querySelector<HTMLSelectElement>('[data-media-library]');
@@ -439,6 +448,13 @@ export function mountDeckwiseTeachingSidebar(
   }
   const persistDraft = (nextActions = actions) => {
     if (!view || !context) return false;
+    if (onlineNative) {
+      actions = nextActions;
+      localDrafts.set(view.pageId, { actions: structuredClone(actions), baseline });
+      scheduleSave();
+      renderControls();
+      return true;
+    }
     if (hasNativeTeaching()) {
       const current = readNativeTeaching()!;
       const target = deckwiseEditorBridge.getContext(binding);
@@ -510,21 +526,20 @@ export function mountDeckwiseTeachingSidebar(
       return false;
     }
     stopAudio();
-    if (!hasNativeTeaching()) remember(undoActions, JSON.stringify(actions));
+    if (!hasNativeTeaching() || onlineNative) remember(undoActions, JSON.stringify(actions));
     redoActions.length = 0;
     if (!persistDraft(next)) return false;
     if (redraw) render();
     return true;
   };
   const changeHistory = (undo: boolean) => {
-    if (hasNativeTeaching()) {
-      if (!view || page()?.locked || running || lesson || draftError) return;
+    if (!editable() || running) return;
+    if (hasNativeTeaching() && !onlineNative) {
       stopAudio();
       nativeTeachingHistory(undo);
       void load(deckwiseEditorBridge.getContext(binding));
       return;
     }
-    if (!editable() || running) return;
     const from = undo ? undoActions : redoActions,
       to = undo ? redoActions : undoActions;
     if (!from.length) return;
@@ -569,12 +584,14 @@ export function mountDeckwiseTeachingSidebar(
     }
     const local = localDrafts.get(next.pageId);
     if (local) {
-      if (local.baseline === JSON.stringify(next.project)) actions = local.actions;
-      else
+      if (local.baseline === (onlineNative ? baseline : JSON.stringify(next.project))) actions = local.actions;
+      else {
+        if (onlineNative) actions = local.actions;
         draftError =
           getLanguage() === 'en'
             ? 'Unsaved changes conflict with the current version. Discard the draft to continue with the saved version.'
             : '未保存修改与当前版本冲突。可删除草稿，继续使用已保存内容。';
+      }
     }
     render(preserveLesson);
   };
@@ -604,6 +621,7 @@ export function mountDeckwiseTeachingSidebar(
       return { data: data!, target };
     }
   };
+  let readingRevision: string | undefined;
   const load = async (next: Context, preserveLesson?: LessonRun, retryMediaRead = true) => {
     clearTimeout(saveTimer);
     const token = ++epoch;
@@ -701,6 +719,9 @@ export function mountDeckwiseTeachingSidebar(
         return;
       }
       if (
+        !onlineNative &&
+        !data.readOnly &&
+        !target.readOnly &&
         !preserveLesson &&
         !changed() &&
         data.project.taskType === 'scene' &&
@@ -815,6 +836,7 @@ export function mountDeckwiseTeachingSidebar(
       throw new Error(getLanguage() === 'en' ? 'Teaching for this slide is still loading.' : '教学页面尚未就绪');
     if (draftError) throw new Error(draftError);
     if (!changed()) return;
+    if (view.readOnly || context.readOnly) throw new Error('当前课件为只读，无法保存教学修改');
     if (page()?.locked)
       throw new Error(
         getLanguage() === 'en'
@@ -939,8 +961,9 @@ export function mountDeckwiseTeachingSidebar(
   };
   function scheduleSave() {
     clearTimeout(saveTimer);
+    if (view?.readOnly || context?.readOnly) return;
     saveTimer = setTimeout(() => {
-      if (disposed || !changed() || draftError || page()?.locked) return;
+      if (disposed || !changed() || draftError || view?.readOnly || context?.readOnly || page()?.locked) return;
       if (
         busy ||
         running ||
@@ -1019,7 +1042,7 @@ export function mountDeckwiseTeachingSidebar(
           : '请先退出原生幻灯片放映，再预览教学提示',
       );
     const runId = timelineRun;
-    if (!view?.project.source?.sha256 || !nativeDocument)
+    if (!view || (!onlineNative && !view.project.source?.sha256) || !nativeDocument)
       throw new Error(
         getLanguage() === 'en'
           ? 'Reload this slide’s teaching to get the current source.'
@@ -1029,7 +1052,7 @@ export function mountDeckwiseTeachingSidebar(
     const next = await createTeachingAttentionPreview({
       doc: nativeDocument,
       page: view.pageNumber,
-      sourceSha256: view.project.source.sha256,
+      sourceSha256: view.project.source?.sha256,
       objects: view.teachingObjects ?? [],
       slideshow,
       onError: (error) => {
@@ -1111,7 +1134,9 @@ export function mountDeckwiseTeachingSidebar(
       if (
         nativeNodes.some(
           (node, index) =>
-            node.version !== 1 || node.stepIndex !== index || node.sourceSha256 !== view!.project.source?.sha256,
+            node.version !== 1 ||
+            node.stepIndex !== index ||
+            (!onlineNative && node.sourceSha256 !== view!.project.source?.sha256),
         )
       )
         throw new Error(
@@ -1121,7 +1146,7 @@ export function mountDeckwiseTeachingSidebar(
         );
       if (nativeNodes.length) {
         assertNativeTeachingAnimations(view!.pageNumber);
-        if (deckwisePageLineage.context()?.sourceSha256 !== view!.project.source?.sha256)
+        if (!onlineNative && deckwisePageLineage.context()?.sourceSha256 !== view!.project.source?.sha256)
           throw new Error(
             getLanguage() === 'en'
               ? 'Save and reopen this PPT before starting the slideshow.'
@@ -1279,6 +1304,7 @@ export function mountDeckwiseTeachingSidebar(
               retained,
               timelineStepCount: stepCount || undefined,
               generatedMotions: true,
+              online: onlineNative,
               schedule,
               onReady: () => {
                 if (isCurrent()) {
@@ -1516,7 +1542,8 @@ export function mountDeckwiseTeachingSidebar(
             speechMotions: motionSteps.length ? motionSteps : undefined,
             native: inSlideshow
               ? {
-                  sourceSha256: view!.project.source!.sha256,
+                  sourceSha256:
+                    onlineNative && nativeNodes.length ? nativeNodes[0].sourceSha256 : view!.project.source!.sha256,
                   stepCount,
                   next: (index: number) => teachingSlideshow!.next(index),
                   pause: () => teachingSlideshow?.pause(),
@@ -2415,7 +2442,8 @@ export function mountDeckwiseTeachingSidebar(
     text.rows = 1;
     text.className = 'teaching-speech-text';
     text.value = action.text;
-    text.disabled = !editable();
+    text.readOnly = onlineNative && !editable();
+    text.disabled = !onlineNative && !editable();
     text.setAttribute(
       'aria-label',
       getLanguage() === 'en' ? `Narration segment ${index + 1}` : `第 ${index + 1} 段讲解`,
@@ -2441,8 +2469,10 @@ export function mountDeckwiseTeachingSidebar(
         delete next[key];
       if (Array.isArray(action.visualCues)) {
         const retained = action.visualCues
-          .filter((cue: AttentionCue) => cue.trigger)
-          .map((cue: AttentionCue) => ({ ...cue, trigger: relocateAnimationTrigger(cue.trigger!, text.value) }));
+          .filter((cue: AttentionCue) => cue.effect)
+          .map((cue: AttentionCue) =>
+            cue.trigger ? { ...cue, trigger: relocateAnimationTrigger(cue.trigger, text.value) } : cue,
+          );
         if (retained.length) next.visualCues = retained;
       }
       speechSelections.delete(action.id);
@@ -2627,9 +2657,11 @@ export function mountDeckwiseTeachingSidebar(
             ? t('teachingVoiceGenerated')
             : task.task?.state === 'failed'
               ? t('teachingVoiceFailed')
-              : task.phase === 'submitted'
-                ? t('teachingVoiceGenerating')
-                : t('teachingVoicePrepared'),
+              : onlineNative && task.phase === 'submission-unknown'
+                ? '配音生成结果待确认，请勿重复提交'
+                : task.phase === 'submitted'
+                  ? t('teachingVoiceGenerating')
+                  : t('teachingVoicePrepared'),
         ),
       );
       const technical = element(
@@ -3549,7 +3581,7 @@ export function mountDeckwiseTeachingSidebar(
         () => {
           try {
             const source = view?.project.source?.sha256;
-            if (!source || deckwisePageLineage.context()?.sourceSha256 !== source)
+            if (!onlineNative && (!source || deckwisePageLineage.context()?.sourceSha256 !== source))
               throw new Error(
                 getLanguage() === 'en'
                   ? 'Save and reopen the PPT before linking animations for this slide.'
@@ -3566,13 +3598,14 @@ export function mountDeckwiseTeachingSidebar(
               throw new Error(
                 getLanguage() === 'en' ? 'This slide has reached the teaching step limit.' : '本页教学节点超过数量限制',
               );
+            const signatures = onlineNative ? nativeAnimationSignatures(view!.pageNumber, true) : undefined;
             edit([
               ...actions,
               ...effects.map((_, stepIndex) => ({
                 id: crypto.randomUUID(),
                 type: 'native_animation',
                 version: 1,
-                sourceSha256: source,
+                ...(signatures ? { expectedAnimation: signatures[stepIndex] } : { sourceSha256: source }),
                 stepIndex,
               })),
             ]);
@@ -3638,9 +3671,13 @@ export function mountDeckwiseTeachingSidebar(
   function setOpen(expanded: boolean) {
     if (expanded || open) showPanel(expanded ? 'teaching' : null);
   }
+  const localEditorDocument = () => (findEditorWindow() === window ? document : undefined);
   const sidebar = createSidebarEntry(
     () => setOpen(!open),
     () => (getLanguage() === 'en' ? 'Teaching timeline' : '教学时间轴'),
+    undefined,
+    undefined,
+    localEditorDocument,
   );
   const imageSidebar = editorImages
     ? createSidebarEntry(
@@ -3651,10 +3688,10 @@ export function mountDeckwiseTeachingSidebar(
       )
     : undefined;
   const mount = () => {
-    for (const frame of document.querySelectorAll<HTMLIFrameElement>('#app iframe')) {
-      const doc = frame.contentDocument;
-      const container = doc?.querySelector<HTMLElement>('#right-menu .right-panel');
-      if (!doc || !container) continue;
+    const doc = findEditorWindow()?.document;
+    if (doc) {
+      const container = doc.querySelector<HTMLElement>('#right-menu .right-panel');
+      if (!container) return;
       if (panel?.ownerDocument === doc) return;
       panel?.remove();
       stopNativeClicks?.();
@@ -3758,6 +3795,10 @@ export function mountDeckwiseTeachingSidebar(
       }
       try {
         if (lesson?.navigating || lesson?.continuous || projectingMotions || writingManualPage) return;
+        if (onlineNative && running) {
+          refreshAfterAction = true;
+          return;
+        }
         if (hasUnsavedChanges() && !hasNativeTeaching()) {
           notice(
             getLanguage() === 'en'
@@ -3767,7 +3808,16 @@ export function mountDeckwiseTeachingSidebar(
           return;
         }
         const next = deckwiseEditorBridge.getContext(binding);
-        const native = readNativeTeaching();
+        const native = hasNativeTeaching() ? readNativeTeaching() : undefined;
+        if (
+          busy &&
+          native &&
+          readingRevision === native.revision &&
+          context &&
+          next.page === context.page &&
+          next.editGeneration === context.editGeneration
+        )
+          return;
         if (native) {
           if (
             !view ||
@@ -3775,6 +3825,7 @@ export function mountDeckwiseTeachingSidebar(
             native.revision !== view.project.teachingRevision ||
             !samePageOrder(native.pages)
           ) {
+            readingRevision = native.revision;
             void load(next);
             return;
           }
