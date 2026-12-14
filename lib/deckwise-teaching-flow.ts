@@ -231,6 +231,8 @@ export const teachingFlowStyles = `
   .deckwise-teaching-sidebar .teaching-node-controls button:last-child:hover:not(:disabled) { color:#b54735; }
   .deckwise-teaching-sidebar article[data-drop-target] { border-top:2px solid var(--teaching-accent); }
   .deckwise-teaching-sidebar .teaching-inspector { padding:0 14px 16px 44px; overflow:visible; }
+  .deckwise-teaching-sidebar .teaching-inspector > label { display:grid; grid-template-columns:minmax(0,1fr); gap:4px; min-width:0; margin:0 0 8px; }
+  .deckwise-teaching-sidebar .teaching-inspector > label > textarea { width:100%; min-width:0; min-height:90px; max-height:240px; height:auto; field-sizing:content; overflow-y:auto; resize:vertical; border-color:var(--teaching-line); }
   .deckwise-teaching-sidebar textarea,.deckwise-teaching-sidebar input,.deckwise-teaching-sidebar select { border-color:var(--teaching-line); border-radius:6px; font:inherit; font-size:12px; padding:8px; }
   .deckwise-teaching-sidebar .teaching-inspector textarea { min-height:90px; margin:0 0 8px; padding:10px 11px; line-height:1.8; background:var(--teaching-surface); border-color:transparent; }
   .deckwise-teaching-sidebar .teaching-inspector .teaching-speech-text { field-sizing:content; min-height:58px; max-height:240px; height:auto; overflow-y:auto; resize:none; }
